@@ -16,15 +16,42 @@ import (
 	"mioreel-gateway/server/internal/signer"
 )
 
-// AppModelRoute describes one video_model upstream route (REF L1011-1016).
-type AppModelRoute struct {
-	URL    string
-	Single bool
+// DefaultUpstreamOrigins lists the upstream API origins in fallback order (THLRedGuo origins + sinfonlinec IDC shard).
+var DefaultUpstreamOrigins = []string{
+	"https://reading.snssdk.com",
+	"https://api5-normal-sinfonlineb.fqnovel.com",
+	"https://api5-normal-sinfonlinea.fqnovel.com",
+	"https://api5-normal-sinfonlinec.fqnovel.com",
+	"https://api5-normal.fqnovel.com",
 }
 
+// AppModelRoute describes one video_model upstream route.
+type AppModelRoute struct {
+	URL         string
+	Single      bool
+	BookAPI     bool
+	StripMedusa bool
+}
+
+func (r AppModelRoute) sameAs(other AppModelRoute) bool {
+	return r.URL == other.URL &&
+		r.Single == other.Single &&
+		r.BookAPI == other.BookAPI &&
+		r.StripMedusa == other.StripMedusa
+}
+
+// DefaultAppModelRoutes matches THLRedGuo 7.4.9.32 + 0c572afe playback model routing plus sinfonlinec IDC shard:
+// 1-5: GET /reading/bookapi/video_tab/multi_video_model/v without x-medusa across all 5 origins
+// 6:   GET /reading/bookapi/video_tab/multi_video_model/v with x-medusa on primary origin
+// 7-9: POST /novel/player/multi_video_model/v1/ and /video_model/v1/ legacy fallbacks
 var DefaultAppModelRoutes = []AppModelRoute{
+	{URL: "https://reading.snssdk.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
+	{URL: "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
+	{URL: "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
+	{URL: "https://api5-normal-sinfonlinec.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
+	{URL: "https://api5-normal.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
+	{URL: "https://reading.snssdk.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: false},
 	{URL: "https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/", Single: false},
-	{URL: "https://reading.snssdk.com/novel/player/multi_video_model/v1/", Single: false},
 	{URL: "https://reading.snssdk.com/novel/player/video_model/v1/", Single: true},
 	{URL: "https://api5-normal.fqnovel.com/novel/player/multi_video_model/v1/", Single: false},
 }
@@ -35,6 +62,9 @@ var allowedDiscoveryPaths = map[string]struct{}{
 	"/reading/bookapi/plan/v":                 {},
 	"/reading/bookapi/bookmall/tab/v":         {},
 	"/reading/bookapi/bookmall/cell/change/v": {},
+	"/reading/bookapi/directory/all_items/v":  {},
+	"/reading/bookapi/multi-detail/v1/":       {},
+	"/reading/user/subscribe/list/v":          {},
 }
 
 // HongguoClient wraps all signed Hongguo API calls, route fallback, and health tracking.
@@ -42,11 +72,12 @@ type HongguoClient struct {
 	http    *Client
 	metrics *observability.Metrics
 
-	mu                sync.RWMutex
-	preferredRoute    *AppModelRoute
-	preferredUntil    time.Time
-	lastSuccessAt     time.Time
-	consecutiveFailed int64
+	mu                 sync.RWMutex
+	preferredRoute     *AppModelRoute
+	preferredUntil     time.Time
+	preferLegacyDetail bool
+	lastSuccessAt      time.Time
+	consecutiveFailed  int64
 }
 
 func NewHongguoClient(httpClient *Client, metrics *observability.Metrics) *HongguoClient {
@@ -90,7 +121,7 @@ func (c *HongguoClient) orderedRoutes() []AppModelRoute {
 	out := make([]AppModelRoute, 0, len(DefaultAppModelRoutes))
 	out = append(out, *pref)
 	for _, r := range DefaultAppModelRoutes {
-		if r.URL != pref.URL {
+		if !r.sameAs(*pref) {
 			out = append(out, r)
 		}
 	}
@@ -99,17 +130,38 @@ func (c *HongguoClient) orderedRoutes() []AppModelRoute {
 
 func (c *HongguoClient) setPreferredRoute(r AppModelRoute) {
 	c.mu.Lock()
-	c.preferredRoute = &AppModelRoute{URL: r.URL, Single: r.Single}
-	c.preferredUntil = time.Now().Add(5 * time.Minute)
+	cp := r
+	c.preferredRoute = &cp
+	c.preferredUntil = time.Now().Add(30 * time.Minute)
 	c.mu.Unlock()
 }
 
 func (c *HongguoClient) clearPreferredRoute(r AppModelRoute) {
 	c.mu.Lock()
-	if c.preferredRoute != nil && c.preferredRoute.URL == r.URL {
+	if c.preferredRoute != nil && c.preferredRoute.sameAs(r) {
 		c.preferredRoute = nil
 		c.preferredUntil = time.Time{}
 	}
+	c.mu.Unlock()
+}
+
+// ResetPreferredRoute clears any cached sticky video_model route (e.g. after rotating the guest device).
+func (c *HongguoClient) ResetPreferredRoute() {
+	c.mu.Lock()
+	c.preferredRoute = nil
+	c.preferredUntil = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *HongguoClient) isPreferLegacyDetail() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.preferLegacyDetail
+}
+
+func (c *HongguoClient) setPreferLegacyDetail(v bool) {
+	c.mu.Lock()
+	c.preferLegacyDetail = v
 	c.mu.Unlock()
 }
 
@@ -180,9 +232,18 @@ func parseJSONInt64(r json.RawMessage) int64 {
 	return 0
 }
 
-// FetchVideoModel implements requestAppVideoModel (REF L1025-1055) with 4-route fallback and 5-min sticky preference.
-// Returns (model, routeHost, error).
+// FetchVideoModel fetches a video model using the default content type (1).
 func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profile, dev signer.Device, videoID string, deadline time.Time) (*resolver.VideoModel, string, error) {
+	return c.FetchVideoModelWithContentType(ctx, prof, dev, videoID, 1, deadline)
+}
+
+// FetchVideoModelWithContentType implements requestAppVideoModel with video_tab GET priority
+// (stripping x-medusa across 4 origins first, then retrying with x-medusa) and POST fallback routes.
+// Returns (model, routeHost, error).
+func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof *signer.Profile, dev signer.Device, videoID string, contentType int, deadline time.Time) (*resolver.VideoModel, string, error) {
+	if contentType <= 0 {
+		contentType = 1
+	}
 	routes := c.orderedRoutes()
 	var lastErr error
 
@@ -202,29 +263,52 @@ func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profil
 			routeHost = u.Host
 		}
 
-		var bodyPayload any
-		if route.Single {
-			bodyPayload = map[string]any{
-				"video_id":     videoID,
-				"content_type": 1,
-				"biz_param":    defaultBizParam(),
+		var method string
+		var signed signer.SignedRequest
+		var err error
+		if route.BookAPI {
+			method = "GET"
+			biz := defaultBizParam()
+			query := []signer.QueryKV{
+				{Key: "video_id", Value: videoID},
+				{Key: "video_platform", Value: strconv.Itoa(biz.VideoPlatform)},
+				{Key: "need_all_video_definition", Value: strconv.FormatBool(biz.NeedAllVideoDefinition)},
+				{Key: "use_os_player", Value: strconv.FormatBool(biz.UseOSPlayer)},
+				{Key: "device_level", Value: strconv.Itoa(biz.DeviceLevel)},
+				{Key: "need_mp4_align", Value: strconv.FormatBool(biz.NeedMP4Align)},
+			}
+			signed, err = signer.BuildSignedRequest(prof, nil, route.URL, query, dev, time.Now())
+			if err != nil {
+				return nil, routeHost, err
+			}
+			if route.StripMedusa {
+				delete(signed.Headers, "x-medusa")
 			}
 		} else {
-			bodyPayload = map[string]any{
-				"biz_param": defaultBizParam(),
-				"mixed_video_id_map": map[string][]string{
-					"1004": {videoID},
-				},
+			method = "POST"
+			var bodyPayload any
+			if route.Single {
+				bodyPayload = map[string]any{
+					"video_id":     videoID,
+					"content_type": contentType,
+					"biz_param":    defaultBizParam(),
+				}
+			} else {
+				bodyPayload = map[string]any{
+					"biz_param": defaultBizParam(),
+					"mixed_video_id_map": map[string][]string{
+						strconv.Itoa(contentType): {videoID},
+					},
+				}
 			}
-		}
-		bodyBytes, err := json.Marshal(bodyPayload)
-		if err != nil {
-			return nil, routeHost, &UpstreamError{Code: "INVALID_RESPONSE", Message: err.Error(), Err: err}
-		}
-
-		signed, err := signer.BuildSignedRequest(prof, bodyBytes, route.URL, nil, dev, time.Now())
-		if err != nil {
-			return nil, routeHost, err
+			bodyBytes, marshalErr := json.Marshal(bodyPayload)
+			if marshalErr != nil {
+				return nil, routeHost, &UpstreamError{Code: "INVALID_RESPONSE", Message: marshalErr.Error(), Err: marshalErr}
+			}
+			signed, err = signer.BuildSignedRequest(prof, bodyBytes, route.URL, nil, dev, time.Now())
+			if err != nil {
+				return nil, routeHost, err
+			}
 		}
 
 		perReqDeadline := time.Now().Add(3500 * time.Millisecond)
@@ -232,7 +316,7 @@ func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profil
 			perReqDeadline = deadline
 		}
 
-		text, err := c.http.DoText(ctx, "POST", signed.URL, signed.Headers, signed.Body, perReqDeadline)
+		text, err := c.http.DoText(ctx, method, signed.URL, signed.Headers, signed.Body, perReqDeadline)
 		if err != nil {
 			lastErr = err
 			if c.metrics != nil {
@@ -252,7 +336,7 @@ func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profil
 		}
 
 		var resp videoModelResponse
-		if err := json.Unmarshal([]byte(text), &resp); err != nil || resp.Data == nil {
+		if err := json.Unmarshal([]byte(text), &resp); err != nil {
 			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_model envelope parse failed", Err: err}
 			if c.metrics != nil {
 				c.metrics.IncUpstreamRequest(routeHost, "INVALID_RESPONSE")
@@ -270,8 +354,24 @@ func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profil
 			return nil, routeHost, &UpstreamError{Code: "BUSINESS_REJECTED", Message: "upstream video_model rejected request"}
 		}
 
+		if resp.Data == nil {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_model missing data object"}
+			if c.metrics != nil {
+				c.metrics.IncUpstreamRequest(routeHost, "INVALID_RESPONSE")
+			}
+			c.clearPreferredRoute(route)
+			continue
+		}
+
 		var entryRaw json.RawMessage
-		if route.Single {
+		if route.BookAPI {
+			var entries map[string]json.RawMessage
+			if rawMap, ok := resp.Data["video_model_data"]; ok && len(rawMap) > 0 && string(rawMap) != "null" {
+				if err := json.Unmarshal(rawMap, &entries); err == nil {
+					entryRaw = entries[videoID]
+				}
+			}
+		} else if route.Single {
 			entryRaw, _ = json.Marshal(resp.Data)
 		} else {
 			entryRaw = resp.Data[videoID]
@@ -300,6 +400,14 @@ func (c *HongguoClient) FetchVideoModel(ctx context.Context, prof *signer.Profil
 			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "invalid video_model JSON", Err: err}
 			if c.metrics != nil {
 				c.metrics.IncUpstreamRequest(routeHost, "INVALID_RESPONSE")
+			}
+			c.clearPreferredRoute(route)
+			continue
+		}
+		if len(model.VideoList) == 0 && len(model.FallbackAPI) == 0 {
+			lastErr = &UpstreamError{Code: "MISSING_MODEL", Message: "video_model missing video_list and fallback_api"}
+			if c.metrics != nil {
+				c.metrics.IncUpstreamRequest(routeHost, "MISSING_MODEL")
 			}
 			c.clearPreferredRoute(route)
 			continue
@@ -425,7 +533,7 @@ func extractFallbackURL(raw json.RawMessage) string {
 	return ""
 }
 
-// AppDetailVideoData represents the parsed video_data from /novel/player/video_detail/v1/.
+// AppDetailVideoData represents the parsed video_data from detail endpoints.
 type AppDetailVideoData struct {
 	SeriesID           string            `json:"series_id"`
 	SeriesIDStr        string            `json:"series_id_str"`
@@ -438,6 +546,7 @@ type AppDetailVideoData struct {
 	VideoDesc          string            `json:"video_desc"`
 	Intro              string            `json:"intro"`
 	Desc               string            `json:"desc"`
+	ContentType        resolver.FlexInt  `json:"content_type"`
 	EpisodeCnt         resolver.FlexInt  `json:"episode_cnt"`
 	AccessibleEpisodes resolver.FlexInt  `json:"accessible_episode_cnt"`
 	AccessibleCount    resolver.FlexInt  `json:"accessible_count"`
@@ -451,38 +560,313 @@ type AppEpisodeEntry struct {
 	DisablePlay bool   `json:"disable_play"`
 }
 
-// FetchDetailRaw implements fetchAppDetailRaw (REF L1166).
-func (c *HongguoClient) FetchDetailRaw(ctx context.Context, prof *signer.Profile, dev signer.Device, seriesID string, deadline time.Time) (*AppDetailVideoData, error) {
-	bodyBytes, _ := json.Marshal(map[string]string{"series_id": seriesID})
-	signed, err := signer.BuildSignedRequest(prof, bodyBytes, "https://reading.snssdk.com/novel/player/video_detail/v1/", nil, dev, time.Now())
+func (c *HongguoClient) doDetailCall(
+	ctx context.Context,
+	prof *signer.Profile,
+	dev signer.Device,
+	origin string,
+	batch bool,
+	useLegacy bool,
+	payload []byte,
+	seriesID string,
+	deadline time.Time,
+) (*AppDetailVideoData, int64, error) {
+	path := "/novel/player/video_detail/v1/"
+	if batch {
+		path = "/novel/player/multi_video_detail/v1/"
+	}
+
+	var signed signer.SignedRequest
+	var err error
+	if useLegacy {
+		signed, err = signer.BuildLegacySignedRequest(payload, origin+path, nil, dev, time.Now())
+	} else {
+		signed, err = signer.BuildSignedRequest(prof, payload, origin+path, nil, dev, time.Now())
+	}
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	signed.Headers["lc"] = "101"
 
-	text, err := c.http.DoText(ctx, "POST", signed.URL, signed.Headers, signed.Body, deadline)
-	if err != nil {
-		c.recordFailure()
-		return nil, err
+	perReqDeadline := time.Now().Add(4500 * time.Millisecond)
+	if deadline.Before(perReqDeadline) {
+		perReqDeadline = deadline
 	}
 
-	var res struct {
-		Code json.RawMessage `json:"code"`
-		Data struct {
+	text, err := c.http.DoText(ctx, "POST", signed.URL, signed.Headers, signed.Body, perReqDeadline)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	var env struct {
+		Code    json.RawMessage            `json:"code"`
+		CapCode json.RawMessage            `json:"Code"`
+		Data    map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &env); err != nil {
+		return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail parse failed", Err: err}
+	}
+	if bizCode := parseJSONCode(env.CapCode, env.Code); bizCode != 0 {
+		return nil, bizCode, &UpstreamError{Code: "DETAIL_REJECTED", Message: "video_detail rejected"}
+	}
+	if env.Data == nil {
+		return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail missing data"}
+	}
+
+	var vd *AppDetailVideoData
+	if batch {
+		rawEntry := env.Data[seriesID]
+		if len(rawEntry) == 0 || string(rawEntry) == "null" {
+			return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "multi_video_detail missing requested series_id"}
+		}
+		var wrapper struct {
 			VideoData *AppDetailVideoData `json:"video_data"`
-		} `json:"data"`
+		}
+		if err := json.Unmarshal(rawEntry, &wrapper); err != nil {
+			return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "multi_video_detail entry parse failed", Err: err}
+		}
+		vd = wrapper.VideoData
+	} else {
+		rawVD := env.Data["video_data"]
+		if len(rawVD) == 0 || string(rawVD) == "null" {
+			return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail missing video_data"}
+		}
+		var parsedVD AppDetailVideoData
+		if err := json.Unmarshal(rawVD, &parsedVD); err != nil {
+			return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail video_data parse failed", Err: err}
+		}
+		vd = &parsedVD
 	}
-	if err := json.Unmarshal([]byte(text), &res); err != nil {
-		return nil, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail parse failed", Err: err}
+
+	if vd == nil {
+		return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail missing video_data"}
 	}
-	if parseJSONCode(res.Code) != 0 {
-		return nil, &UpstreamError{Code: "DETAIL_REJECTED", Message: "video_detail rejected"}
+	if returnedID := firstStr(vd.SeriesIDStr, vd.SeriesID); returnedID != "" && returnedID != seriesID {
+		return nil, 0, &UpstreamError{Code: "INVALID_RESPONSE", Message: "video_detail returned mismatched series_id"}
 	}
-	if res.Data.VideoData == nil {
-		return nil, &UpstreamError{Code: "MISSING_EPISODE", Message: "video_detail missing video_data"}
+	return vd, 0, nil
+}
+
+func (c *HongguoClient) fetchDirectoryAllItems(ctx context.Context, prof *signer.Profile, dev signer.Device, seriesID string, deadline time.Time) (*AppDetailVideoData, error) {
+	params := []signer.QueryKV{
+		{Key: "book_id", Value: seriesID},
+		{Key: "book_type", Value: "2"},
 	}
-	c.recordSuccess()
-	return res.Data.VideoData, nil
+	var lastErr error
+	for _, origin := range DefaultUpstreamOrigins {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		signed, err := signer.BuildSignedRequest(prof, nil, origin+"/reading/bookapi/directory/all_items/v", params, dev, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		signed.Headers["lc"] = "101"
+
+		perReqDeadline := time.Now().Add(4500 * time.Millisecond)
+		if deadline.Before(perReqDeadline) {
+			perReqDeadline = deadline
+		}
+		text, err := c.http.DoText(ctx, "GET", signed.URL, signed.Headers, nil, perReqDeadline)
+		if err != nil {
+			lastErr = err
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		var env struct {
+			Code    json.RawMessage `json:"code"`
+			CapCode json.RawMessage `json:"Code"`
+			Data    *struct {
+				BookInfo *struct {
+					BookID         string           `json:"book_id"`
+					BookName       string           `json:"book_name"`
+					ThumbURL       string           `json:"thumb_url"`
+					Abstract       string           `json:"abstract"`
+					BookAbstractV2 string           `json:"book_abstract_v2"`
+					SerialCount    resolver.FlexInt `json:"serial_count"`
+					ContentType    resolver.FlexInt `json:"content_type"`
+				} `json:"book_info"`
+				ItemDataList []struct {
+					ItemID      string `json:"item_id"`
+					Title       string `json:"title"`
+					DisablePlay bool   `json:"disable_play"`
+				} `json:"item_data_list"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(text), &env); err != nil {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "directory/all_items parse failed", Err: err}
+			continue
+		}
+		if parseJSONCode(env.CapCode, env.Code) != 0 {
+			return nil, &UpstreamError{Code: "DETAIL_REJECTED", Message: "directory/all_items rejected"}
+		}
+		if env.Data == nil {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "directory/all_items missing data"}
+			continue
+		}
+
+		out := &AppDetailVideoData{
+			SeriesID: seriesID,
+		}
+		if bi := env.Data.BookInfo; bi != nil {
+			if bid := strings.TrimSpace(bi.BookID); bid != "" && bid != seriesID {
+				lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "directory/all_items mismatched book_id"}
+				continue
+			}
+			out.SeriesTitle = strings.TrimSpace(bi.BookName)
+			out.SeriesCover = strings.TrimSpace(bi.ThumbURL)
+			out.SeriesIntro = firstStr(bi.Abstract, bi.BookAbstractV2)
+			out.EpisodeCnt = bi.SerialCount
+			out.ContentType = bi.ContentType
+		}
+		for _, item := range env.Data.ItemDataList {
+			vid := strings.TrimSpace(item.ItemID)
+			if vid == "" {
+				continue
+			}
+			out.VideoList = append(out.VideoList, AppEpisodeEntry{
+				VID:         vid,
+				VideoID:     vid,
+				Title:       strings.TrimSpace(item.Title),
+				DisablePlay: item.DisablePlay,
+			})
+		}
+		if len(out.VideoList) == 0 && out.SeriesTitle == "" {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "directory/all_items returned empty series"}
+			continue
+		}
+		return out, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "directory/all_items timed out"}
+}
+
+// FetchDetailRaw implements THLRedGuo 7.4.9.32 + 0c572afe detail routing:
+// 1. POST /novel/player/multi_video_detail/v1/ (v5 signer, switching to cached legacy v3 signer on empty/recoverable response across 4 origins)
+// 2. GET /reading/bookapi/directory/all_items/v (also used on single-series code 101000 rejection)
+// 3. POST /novel/player/video_detail/v1/ fallback
+func (c *HongguoClient) FetchDetailRaw(ctx context.Context, prof *signer.Profile, dev signer.Device, seriesID string, deadline time.Time) (*AppDetailVideoData, error) {
+	payload, _ := json.Marshal(map[string]any{
+		"series_id": seriesID,
+		"biz_param": map[string]any{
+			"video_id_type":       1,
+			"source":              5,
+			"detail_page_version": 0,
+		},
+	})
+
+	var lastErr error
+	var singleRejected101000 bool
+	preferLegacy := c.isPreferLegacyDetail()
+
+	// Phase 1: POST /novel/player/multi_video_detail/v1/
+	if !preferLegacy {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if time.Now().Before(deadline) {
+			vd, bizCode, err := c.doDetailCall(ctx, prof, dev, DefaultUpstreamOrigins[0], true, false, payload, seriesID, deadline)
+			if err == nil {
+				c.recordSuccess()
+				return vd, nil
+			}
+			lastErr = err
+			if bizCode == 101000 {
+				singleRejected101000 = true
+			} else if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+		}
+	}
+
+	if !singleRejected101000 {
+		allLegacyRecoverableFailed := true
+		for _, origin := range DefaultUpstreamOrigins {
+			if ctx.Err() != nil {
+				return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			vd, bizCode, err := c.doDetailCall(ctx, prof, dev, origin, true, true, payload, seriesID, deadline)
+			if err == nil {
+				c.setPreferLegacyDetail(true)
+				c.recordSuccess()
+				return vd, nil
+			}
+			lastErr = err
+			if bizCode == 101000 {
+				singleRejected101000 = true
+				allLegacyRecoverableFailed = false
+				break
+			}
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+		}
+		if preferLegacy && allLegacyRecoverableFailed {
+			c.setPreferLegacyDetail(false)
+		}
+	}
+
+	// Phase 2: GET /reading/bookapi/directory/all_items/v
+	if ctx.Err() == nil && time.Now().Before(deadline) {
+		vd, err := c.fetchDirectoryAllItems(ctx, prof, dev, seriesID, deadline)
+		if err == nil {
+			c.recordSuccess()
+			return vd, nil
+		}
+		if singleRejected101000 {
+			c.recordFailure()
+			return nil, lastErr
+		}
+		if !IsRecoverableModelError(err) {
+			c.recordFailure()
+			return nil, err
+		}
+		lastErr = err
+	}
+
+	// Phase 3: POST /novel/player/video_detail/v1/ fallback
+	for _, origin := range DefaultUpstreamOrigins {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		for _, useLegacy := range []bool{false, true} {
+			if !time.Now().Before(deadline) {
+				break
+			}
+			vd, _, err := c.doDetailCall(ctx, prof, dev, origin, false, useLegacy, payload, seriesID, deadline)
+			if err == nil {
+				c.recordSuccess()
+				return vd, nil
+			}
+			lastErr = err
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+		}
+	}
+
+	c.recordFailure()
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "video_detail timed out"}
 }
 
 var webRouterJSONPattern = regexp.MustCompile(`window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>`)
@@ -572,66 +956,117 @@ func (c *HongguoClient) FetchDetailWebFallback(ctx context.Context, seriesID str
 	return nil, &UpstreamError{Code: "MISSING_EPISODE", Message: "web detail had no episodes"}
 }
 
-// FetchDiscoveryRaw implements fetchAppDiscoveryRaw (REF L1166).
+// FetchDiscoveryRaw implements fetchAppDiscoveryRaw with 4-origin fallback on recoverable errors.
 func (c *HongguoClient) FetchDiscoveryRaw(ctx context.Context, prof *signer.Profile, dev signer.Device, path string, params []signer.QueryKV, deadline time.Time) (json.RawMessage, error) {
 	if _, ok := allowedDiscoveryPaths[path]; !ok {
 		return nil, &UpstreamError{Code: "SECURITY_BLOCKED", Message: "disallowed discovery path: " + path}
 	}
-	signed, err := signer.BuildSignedRequest(prof, nil, "https://reading.snssdk.com"+path, params, dev, time.Now())
-	if err != nil {
-		return nil, err
-	}
-	signed.Headers["lc"] = "101"
 
-	text, err := c.http.DoText(ctx, "GET", signed.URL, signed.Headers, nil, deadline)
-	if err != nil {
-		c.recordFailure()
-		return nil, err
+	var lastErr error
+	for _, origin := range DefaultUpstreamOrigins {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		signed, err := signer.BuildSignedRequest(prof, nil, origin+path, params, dev, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		signed.Headers["lc"] = "101"
+
+		perReqDeadline := time.Now().Add(9 * time.Second)
+		if deadline.Before(perReqDeadline) {
+			perReqDeadline = deadline
+		}
+		text, err := c.http.DoText(ctx, "GET", signed.URL, signed.Headers, nil, perReqDeadline)
+		if err != nil {
+			lastErr = err
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+			continue
+		}
+
+		var envelope struct {
+			Code       json.RawMessage `json:"code"`
+			StatusCode json.RawMessage `json:"status_code"`
+		}
+		if err := json.Unmarshal([]byte(text), &envelope); err != nil {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "discovery JSON invalid", Err: err}
+			continue
+		}
+		if parseJSONCode(envelope.Code, envelope.StatusCode) != 0 {
+			c.recordFailure()
+			return nil, &UpstreamError{Code: "DISCOVERY_REJECTED", Message: "discovery business rejected"}
+		}
+		c.recordSuccess()
+		return json.RawMessage(text), nil
 	}
 
-	var envelope struct {
-		Code       json.RawMessage `json:"code"`
-		StatusCode json.RawMessage `json:"status_code"`
+	c.recordFailure()
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	if err := json.Unmarshal([]byte(text), &envelope); err != nil {
-		return nil, &UpstreamError{Code: "INVALID_RESPONSE", Message: "discovery JSON invalid", Err: err}
-	}
-	if parseJSONCode(envelope.Code, envelope.StatusCode) != 0 {
-		return nil, &UpstreamError{Code: "DISCOVERY_REJECTED", Message: "discovery business rejected"}
-	}
-	c.recordSuccess()
-	return json.RawMessage(text), nil
+	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "discovery request timed out"}
 }
 
-// FetchSearchRaw implements co() (REF L1120).
+// FetchSearchRaw implements co() with 4-origin fallback on recoverable errors.
 func (c *HongguoClient) FetchSearchRaw(ctx context.Context, prof *signer.Profile, dev signer.Device, params []signer.QueryKV, deadline time.Time) (json.RawMessage, error) {
-	signed, err := signer.BuildSignedRequest(prof, nil, "https://reading.snssdk.com/reading/bookapi/search/tab/v", params, dev, time.Now())
-	if err != nil {
-		return nil, err
-	}
-	signed.Headers["lc"] = "101"
+	var lastErr error
+	for _, origin := range DefaultUpstreamOrigins {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		signed, err := signer.BuildSignedRequest(prof, nil, origin+"/reading/bookapi/search/tab/v", params, dev, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		signed.Headers["lc"] = "101"
 
-	text, err := c.http.DoText(ctx, "GET", signed.URL, signed.Headers, nil, deadline)
-	if err != nil {
-		c.recordFailure()
-		return nil, err
+		perReqDeadline := time.Now().Add(9 * time.Second)
+		if deadline.Before(perReqDeadline) {
+			perReqDeadline = deadline
+		}
+		text, err := c.http.DoText(ctx, "GET", signed.URL, signed.Headers, nil, perReqDeadline)
+		if err != nil {
+			lastErr = err
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+			continue
+		}
+
+		var env struct {
+			Code       json.RawMessage `json:"code"`
+			SearchTabs json.RawMessage `json:"search_tabs"`
+		}
+		if err := json.Unmarshal([]byte(text), &env); err != nil {
+			lastErr = &UpstreamError{Code: "INVALID_RESPONSE", Message: "search JSON invalid", Err: err}
+			continue
+		}
+		if parseJSONCode(env.Code) != 0 || len(env.SearchTabs) == 0 || string(env.SearchTabs) == "null" {
+			c.recordFailure()
+			return nil, &UpstreamError{Code: "BUSINESS_REJECTED", Message: "search rejected"}
+		}
+		c.recordSuccess()
+		return json.RawMessage(text), nil
 	}
 
-	var env struct {
-		Code       json.RawMessage `json:"code"`
-		SearchTabs json.RawMessage `json:"search_tabs"`
+	c.recordFailure()
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		return nil, &UpstreamError{Code: "INVALID_RESPONSE", Message: "search JSON invalid", Err: err}
-	}
-	if parseJSONCode(env.Code) != 0 || len(env.SearchTabs) == 0 || string(env.SearchTabs) == "null" {
-		return nil, &UpstreamError{Code: "BUSINESS_REJECTED", Message: "search rejected"}
-	}
-	c.recordSuccess()
-	return json.RawMessage(text), nil
+	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "search request timed out"}
 }
 
-// FetchDanmakuRaw implements so() (REF L1120).
+// FetchDanmakuRaw implements so() with 4-origin fallback on recoverable errors.
 func (c *HongguoClient) FetchDanmakuRaw(ctx context.Context, prof *signer.Profile, dev signer.Device, seriesID, videoID string, startMs, durationMs int64, cursor string, deadline time.Time) (json.RawMessage, error) {
 	payload := map[string]any{
 		"comment_source": 601,
@@ -651,20 +1086,44 @@ func (c *HongguoClient) FetchDanmakuRaw(ctx context.Context, prof *signer.Profil
 		"compliance_status": 0,
 	}
 	bodyBytes, _ := json.Marshal(payload)
-	endpoint := "https://reading.snssdk.com/novel/commentapi/comment/list/" + videoID + "/v1/"
-	signed, err := signer.BuildSignedRequest(prof, bodyBytes, endpoint, nil, dev, time.Now())
-	if err != nil {
-		return nil, err
-	}
-	signed.Headers["lc"] = "101"
 
-	text, err := c.http.DoText(ctx, "POST", signed.URL, signed.Headers, signed.Body, deadline)
-	if err != nil {
-		c.recordFailure()
-		return nil, err
+	var lastErr error
+	for _, origin := range DefaultUpstreamOrigins {
+		if ctx.Err() != nil {
+			return nil, &UpstreamError{Code: "CANCELLED", Message: "cancelled", Err: ctx.Err()}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		endpoint := origin + "/novel/commentapi/comment/list/" + videoID + "/v1/"
+		signed, err := signer.BuildSignedRequest(prof, bodyBytes, endpoint, nil, dev, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		signed.Headers["lc"] = "101"
+
+		perReqDeadline := time.Now().Add(5 * time.Second)
+		if deadline.Before(perReqDeadline) {
+			perReqDeadline = deadline
+		}
+		text, err := c.http.DoText(ctx, "POST", signed.URL, signed.Headers, signed.Body, perReqDeadline)
+		if err != nil {
+			lastErr = err
+			if !IsRecoverableModelError(err) || ctx.Err() != nil {
+				c.recordFailure()
+				return nil, err
+			}
+			continue
+		}
+		c.recordSuccess()
+		return json.RawMessage(text), nil
 	}
-	c.recordSuccess()
-	return json.RawMessage(text), nil
+
+	c.recordFailure()
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "danmaku request timed out"}
 }
 
 // HeadMedia delegates HEAD probe to the underlying HTTP client.

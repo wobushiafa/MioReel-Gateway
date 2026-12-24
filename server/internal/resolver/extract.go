@@ -87,18 +87,20 @@ func Extract(model *VideoModel, videoID string, requestedQuality int) ([]Extract
 
 	var entries []rankedEntry
 	for _, item := range model.VideoList {
-		hasURL := item.MainURL != "" || item.BackupURL != "" || len(item.BackupURLList) > 0
+		hasURL := item.MainURL != "" || item.BackupURL != "" || item.BackupURL1 != "" || len(item.BackupURLList) > 0
 		if !hasURL {
 			continue
 		}
 		metaCodec := ""
 		metaDef := ""
+		metaVType := ""
 		if item.VideoMeta != nil {
 			metaCodec = item.VideoMeta.CodecType
 			metaDef = item.VideoMeta.Definition
+			metaVType = item.VideoMeta.VType
 		}
 		codec := strings.ToLower(firstNonEmpty(item.CodecType, metaCodec))
-		rank := defaultCodecRank(codec, item.VType)
+		rank := defaultCodecRank(codec, firstNonEmpty(item.VType, metaVType))
 		if rank >= 3 {
 			continue
 		}

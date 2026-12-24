@@ -18,10 +18,10 @@ import (
 )
 
 type searchCursor struct {
+	TabType  int
 	Offset   int
 	Passback string
 	SearchID string
-	General  bool
 }
 
 type searchState struct {
@@ -102,18 +102,22 @@ func (s *SearchService) Search(ctx context.Context, rawQuery string, page int) (
 		return gateway.SearchData{}, MapError(err)
 	}
 
-	res, nextCur, hasMore, err := s.fetchPage(ctx, dev, query, cur, deadline)
+	var (
+		res     []gateway.SeriesSummary
+		nextCur searchCursor
+		hasMore bool
+	)
+
+	if page == 1 && cur.Offset == 0 && cur.TabType == 0 {
+		res, nextCur, hasMore, err = s.fetchInitialMerged(ctx, dev, query, deadline)
+	} else {
+		if cur.TabType == 0 {
+			cur.TabType = 29
+		}
+		res, nextCur, hasMore, err = s.fetchPage(ctx, dev, query, cur, deadline)
+	}
 	if err != nil {
 		return gateway.SearchData{}, MapError(err)
-	}
-
-	// Fallback to general tab (tab_type=11) if page 1 feed search returned empty
-	if page == 1 && !cur.General && len(res) == 0 {
-		if fbRes, fbNext, fbMore, fbErr := s.fetchPage(ctx, dev, query, searchCursor{General: true}, deadline); fbErr == nil && len(fbRes) > 0 {
-			res = fbRes
-			nextCur = fbNext
-			hasMore = fbMore
-		}
 	}
 
 	out := gateway.SearchData{
@@ -137,37 +141,49 @@ func (s *SearchService) Search(ctx context.Context, rawQuery string, page int) (
 	return out, nil
 }
 
-type rawSearchTab struct {
-	TabType    resolver.FlexInt `json:"tab_type"`
-	Title      string           `json:"title"`
-	NextOffset resolver.FlexInt `json:"next_offset"`
-	HasMore    bool             `json:"has_more"`
-	Passback   string           `json:"passback"`
-	SearchID   string           `json:"search_id"`
-	Data       []struct {
-		VideoData []struct {
-			SeriesID    string `json:"series_id"`
-			Title       string `json:"title"`
-			Cover       string `json:"cover"`
-			EpisodeCnt  int    `json:"episode_cnt"`
-			VideoDetail *struct {
-				SeriesID    string `json:"series_id"`
-				SeriesIDStr string `json:"series_id_str"`
-				SeriesTitle string `json:"series_title"`
-				SeriesCover string `json:"series_cover"`
-				SeriesIntro string `json:"series_intro"`
-				EpisodeCnt  int    `json:"episode_cnt"`
-			} `json:"video_detail"`
-		} `json:"video_data"`
-	} `json:"data"`
+type rawSearchCell struct {
+	VideoData []struct {
+		SeriesID      string           `json:"series_id"`
+		Title         string           `json:"title"`
+		Cover         string           `json:"cover"`
+		VideoDesc     string           `json:"video_desc"`
+		EpisodeCnt    resolver.FlexInt `json:"episode_cnt"`
+		ContentType   resolver.FlexInt `json:"content_type"`
+		SubscribeItem json.RawMessage  `json:"subscribe_item"`
+		VideoDetail   *struct {
+			SeriesID    string           `json:"series_id"`
+			SeriesIDStr string           `json:"series_id_str"`
+			SeriesTitle string           `json:"series_title"`
+			SeriesCover string           `json:"series_cover"`
+			SeriesIntro string           `json:"series_intro"`
+			EpisodeCnt  resolver.FlexInt `json:"episode_cnt"`
+			ContentType resolver.FlexInt `json:"content_type"`
+		} `json:"video_detail"`
+	} `json:"video_data"`
+	LynxData string `json:"lynx_data"`
 }
 
-func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query string, cur searchCursor, deadline time.Time) ([]gateway.SeriesSummary, searchCursor, bool, error) {
-	tabType := "29"
-	tabName := "feed"
-	if cur.General {
-		tabType = "11"
-		tabName = ""
+type rawSearchTab struct {
+	TabType     resolver.FlexInt `json:"tab_type"`
+	Title       string           `json:"title"`
+	NextOffset  resolver.FlexInt `json:"next_offset"`
+	HasMore     bool             `json:"has_more"`
+	Passback    string           `json:"passback"`
+	SearchID    string           `json:"search_id"`
+	Data        []rawSearchCell  `json:"data"`
+	SectionData []struct {
+		CellDatas []rawSearchCell `json:"cell_datas"`
+	} `json:"section_data"`
+}
+
+type rawSearchEnvelope struct {
+	SearchTabs []rawSearchTab `json:"search_tabs"`
+}
+
+func (s *SearchService) fetchSearchEnvelope(ctx context.Context, dev signer.Device, query string, cur searchCursor, deadline time.Time) (*rawSearchEnvelope, error) {
+	tabType := cur.TabType
+	if tabType != 11 && tabType != 29 {
+		tabType = 11
 	}
 	firstEnter := "false"
 	if cur.Offset == 0 {
@@ -175,12 +191,12 @@ func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query 
 	}
 	params := []signer.QueryKV{
 		{Key: "query", Value: query},
-		{Key: "count", Value: "0"},
+		{Key: "count", Value: "10"},
 		{Key: "offset", Value: strconv.Itoa(cur.Offset)},
-		{Key: "tab_type", Value: tabType},
-		{Key: "tab_name", Value: tabName},
+		{Key: "tab_type", Value: strconv.Itoa(tabType)},
+		{Key: "tab_name", Value: "video"},
 		{Key: "search_source", Value: "1"},
-		{Key: "use_correct", Value: "false"},
+		{Key: "use_correct", Value: "true"},
 		{Key: "use_lynx", Value: "false"},
 		{Key: "user_is_login", Value: "0"},
 		{Key: "bookshelf_search_plan", Value: "4"},
@@ -196,25 +212,120 @@ func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query 
 
 	raw, err := s.upstream.FetchSearchRaw(ctx, s.profiles.Current(), dev, params, deadline)
 	if err != nil {
+		return nil, err
+	}
+	var parsed rawSearchEnvelope
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, &upstream.UpstreamError{Code: "INVALID_RESPONSE", Message: "search parse failed", Err: err}
+	}
+	return &parsed, nil
+}
+
+func pickSearchTab(env *rawSearchEnvelope, wantType int) *rawSearchTab {
+	if env == nil {
+		return nil
+	}
+	for i := range env.SearchTabs {
+		if int(env.SearchTabs[i].TabType) == wantType {
+			return &env.SearchTabs[i]
+		}
+	}
+	for i := range env.SearchTabs {
+		title := strings.TrimSpace(env.SearchTabs[i].Title)
+		if wantType == 11 && title == "综合" {
+			return &env.SearchTabs[i]
+		}
+		if wantType == 29 && (title == "剧集" || title == "短剧") {
+			return &env.SearchTabs[i]
+		}
+	}
+	return nil
+}
+
+func (s *SearchService) fetchInitialMerged(ctx context.Context, dev signer.Device, query string, deadline time.Time) ([]gateway.SeriesSummary, searchCursor, bool, error) {
+	var (
+		env11, env29 *rawSearchEnvelope
+		err11, err29 error
+		wg           sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		env11, err11 = s.fetchSearchEnvelope(ctx, dev, query, searchCursor{TabType: 11}, deadline)
+	}()
+	go func() {
+		defer wg.Done()
+		env29, err29 = s.fetchSearchEnvelope(ctx, dev, query, searchCursor{TabType: 29}, deadline)
+	}()
+	wg.Wait()
+
+	if env11 == nil && env29 == nil {
+		if err11 != nil {
+			return nil, searchCursor{}, false, err11
+		}
+		return nil, searchCursor{}, false, err29
+	}
+
+	tab11 := pickSearchTab(env11, 11)
+	if tab11 == nil {
+		tab11 = pickSearchTab(env29, 11)
+	}
+	tab29 := pickSearchTab(env29, 29)
+	if tab29 == nil {
+		tab29 = pickSearchTab(env11, 29)
+	}
+
+	var list11, list29 []gateway.SeriesSummary
+	var cur11, cur29 searchCursor
+	var more11, more29 bool
+	if tab11 != nil {
+		list11 = extractSearchItems(*tab11)
+		nextOff := int(tab11.NextOffset)
+		more11 = tab11.HasMore && nextOff > 0
+		cur11 = searchCursor{TabType: 11, Offset: nextOff, Passback: tab11.Passback, SearchID: tab11.SearchID}
+	}
+	if tab29 != nil {
+		list29 = extractSearchItems(*tab29)
+		nextOff := int(tab29.NextOffset)
+		more29 = tab29.HasMore && nextOff > 0
+		cur29 = searchCursor{TabType: 29, Offset: nextOff, Passback: tab29.Passback, SearchID: tab29.SearchID}
+	}
+
+	seen := make(map[string]struct{}, len(list11)+len(list29))
+	merged := make([]gateway.SeriesSummary, 0, len(list11)+len(list29))
+	for _, item := range append(list11, list29...) {
+		if _, dup := seen[item.SeriesID]; dup {
+			continue
+		}
+		seen[item.SeriesID] = struct{}{}
+		merged = append(merged, item)
+	}
+
+	if more29 {
+		return merged, cur29, true, nil
+	}
+	if more11 {
+		return merged, cur11, true, nil
+	}
+	if tab29 != nil {
+		return merged, cur29, false, nil
+	}
+	return merged, cur11, false, nil
+}
+
+func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query string, cur searchCursor, deadline time.Time) ([]gateway.SeriesSummary, searchCursor, bool, error) {
+	parsed, err := s.fetchSearchEnvelope(ctx, dev, query, cur, deadline)
+	if err != nil {
 		return nil, searchCursor{}, false, err
 	}
 
-	var parsed struct {
-		SearchTabs []rawSearchTab `json:"search_tabs"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, searchCursor{}, false, &upstream.UpstreamError{Code: "INVALID_RESPONSE", Message: "search parse failed", Err: err}
-	}
-
-	var chosen *rawSearchTab
-	wantType := 29
-	if cur.General {
-		wantType = 11
-	}
-	for i := range parsed.SearchTabs {
-		if int(parsed.SearchTabs[i].TabType) == wantType {
-			chosen = &parsed.SearchTabs[i]
-			break
+	chosen := pickSearchTab(parsed, cur.TabType)
+	if chosen == nil && cur.TabType == 11 {
+		for i := range parsed.SearchTabs {
+			if len(extractSearchItems(parsed.SearchTabs[i])) > 0 {
+				chosen = &parsed.SearchTabs[i]
+				break
+			}
 		}
 	}
 	if chosen == nil && len(parsed.SearchTabs) > 0 {
@@ -227,11 +338,15 @@ func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query 
 	list := extractSearchItems(*chosen)
 	nextOff := int(chosen.NextOffset)
 	hasMore := chosen.HasMore && nextOff > cur.Offset
+	chosenType := int(chosen.TabType)
+	if chosenType == 0 {
+		chosenType = cur.TabType
+	}
 	nextCur := searchCursor{
+		TabType:  chosenType,
 		Offset:   nextOff,
 		Passback: chosen.Passback,
 		SearchID: chosen.SearchID,
-		General:  cur.General,
 	}
 	return list, nextCur, hasMore, nil
 }
@@ -239,24 +354,36 @@ func (s *SearchService) fetchPage(ctx context.Context, dev signer.Device, query 
 func extractSearchItems(tab rawSearchTab) []gateway.SeriesSummary {
 	var out []gateway.SeriesSummary
 	seen := make(map[string]struct{})
-	for _, block := range tab.Data {
-		for _, vd := range block.VideoData {
+
+	var collectCell func(cell rawSearchCell, depth int)
+	collectCell = func(cell rawSearchCell, depth int) {
+		for _, vd := range cell.VideoData {
 			var id, title, cover, intro string
-			var epCnt int
+			var epCnt, ct int
 			if vd.VideoDetail != nil {
 				id = firstNonEmpty(vd.VideoDetail.SeriesIDStr, vd.SeriesID, vd.VideoDetail.SeriesID)
 				title = cleanText(firstNonEmpty(vd.VideoDetail.SeriesTitle, vd.Title))
 				cover = cleanCoverURL(firstNonEmpty(vd.VideoDetail.SeriesCover, vd.Cover))
-				intro = cleanText(vd.VideoDetail.SeriesIntro)
-				epCnt = vd.VideoDetail.EpisodeCnt
+				intro = cleanText(firstNonEmpty(vd.VideoDetail.SeriesIntro, vd.VideoDesc))
+				epCnt = int(vd.VideoDetail.EpisodeCnt)
+				ct = int(vd.VideoDetail.ContentType)
 			} else {
 				id = vd.SeriesID
 				title = cleanText(vd.Title)
 				cover = cleanCoverURL(vd.Cover)
-				epCnt = vd.EpisodeCnt
+				intro = cleanText(vd.VideoDesc)
+				epCnt = int(vd.EpisodeCnt)
+				ct = int(vd.ContentType)
 			}
 			if epCnt <= 0 {
-				epCnt = vd.EpisodeCnt
+				epCnt = int(vd.EpisodeCnt)
+			}
+			if ct <= 0 {
+				ct = int(vd.ContentType)
+			}
+			hasSubscribe := len(vd.SubscribeItem) > 0 && string(vd.SubscribeItem) != "null"
+			if (ct == 1001 || ct == 1003) && epCnt <= 0 && !hasSubscribe {
+				continue
 			}
 			if !isValidID(id) || title == "" {
 				continue
@@ -279,7 +406,31 @@ func extractSearchItems(tab rawSearchTab) []gateway.SeriesSummary {
 				Tags:         []string{},
 			})
 		}
+
+		if depth < 2 {
+			trimmed := strings.TrimSpace(cell.LynxData)
+			if strings.HasPrefix(trimmed, "{") {
+				var ld struct {
+					CellData []rawSearchCell `json:"cell_data"`
+				}
+				if json.Unmarshal([]byte(upstream.QuoteLongJSONIDs(trimmed)), &ld) == nil {
+					for _, child := range ld.CellData {
+						collectCell(child, depth+1)
+					}
+				}
+			}
+		}
 	}
+
+	for _, cell := range tab.Data {
+		collectCell(cell, 0)
+	}
+	for _, sec := range tab.SectionData {
+		for _, cell := range sec.CellDatas {
+			collectCell(cell, 0)
+		}
+	}
+
 	if out == nil {
 		out = []gateway.SeriesSummary{}
 	}

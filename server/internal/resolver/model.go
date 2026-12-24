@@ -77,6 +77,7 @@ type VideoItem struct {
 	Size        FlexInt64 `json:"size"`
 	VideoMeta   *struct {
 		CodecType  string    `json:"codec_type"`
+		VType      string    `json:"vtype"`
 		VWidth     FlexInt   `json:"vwidth"`
 		VHeight    FlexInt   `json:"vheight"`
 		Width      FlexInt   `json:"width"`

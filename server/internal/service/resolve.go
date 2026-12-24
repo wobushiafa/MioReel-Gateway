@@ -177,11 +177,17 @@ func (s *ResolveService) Resolve(ctx context.Context, requestID string, req gate
 		return gateway.ResolveData{}, ge
 	}
 
-	modelKey := fmt.Sprintf("%s|%s|%s|%s", dev.IID, dev.DeviceID, dev.CDID, vid)
+	contentType := 1
+	if s.series != nil && seriesID != "" {
+		contentType = s.series.ContentType(seriesID)
+	}
+	modelKey := fmt.Sprintf("%s|%s|%s|%s|%d", dev.IID, dev.DeviceID, dev.CDID, vid, contentType)
 	var lastErr error
 	var routeHost string
 	var upstreamMs int64
 	mediaFailure := "MEDIA_REJECTED"
+	const maxDeviceRotations = 2
+	deviceRotations := 0
 
 	for attempt := 0; attempt < 2 && ctx.Err() == nil && time.Now().Before(deadline); attempt++ {
 		refreshModel := attempt > 0 || req.AvoidURL != ""
@@ -198,10 +204,37 @@ func (s *ResolveService) Resolve(ctx context.Context, requestID string, req gate
 		}
 
 		if model == nil {
-			upStart := time.Now()
 			var fetchErr error
-			model, routeHost, fetchErr = s.upstream.FetchVideoModel(ctx, s.profiles.Current(), dev, vid, deadline)
-			upstreamMs += time.Since(upStart).Milliseconds()
+			for {
+				upStart := time.Now()
+				model, routeHost, fetchErr = s.upstream.FetchVideoModelWithContentType(ctx, s.profiles.Current(), dev, vid, contentType, deadline)
+				upstreamMs += time.Since(upStart).Milliseconds()
+				if fetchErr == nil {
+					break
+				}
+				var ue *upstream.UpstreamError
+				if errors.As(fetchErr, &ue) && ue.RoutesExhausted && ue.Code == "EMPTY_RESPONSE" &&
+					deviceRotations < maxDeviceRotations && ctx.Err() == nil && time.Now().Before(deadline) {
+					deviceRotations++
+					s.upstream.ResetPreferredRoute()
+					if s.logger != nil {
+						s.logger.Warn("rotating guest device after empty video_model response",
+							slog.String("request_id", requestID),
+							slog.String("failed_device_id", dev.DeviceID),
+							slog.Int("rotation", deviceRotations),
+						)
+					}
+					newDev, rotErr := s.devices.Rotate(ctx, dev, deadline)
+					if rotErr != nil {
+						fetchErr = rotErr
+						break
+					}
+					dev = newDev
+					modelKey = fmt.Sprintf("%s|%s|%s|%s|%d", dev.IID, dev.DeviceID, dev.CDID, vid, contentType)
+					continue
+				}
+				break
+			}
 			if fetchErr != nil {
 				lastErr = fetchErr
 				var ue *upstream.UpstreamError

@@ -22,7 +22,7 @@ import (
 var UpstreamAPIDomains = []string{"fqnovel.com", "snssdk.com"}
 
 var (
-	largeBodyURLPattern = regexp.MustCompile(`^https://reading\.snssdk\.com/reading/bookapi/(search/tab|bookmall/(tab|cell/change))/v\?|^https://reading\.snssdk\.com/novel/player/video_detail/v1/\?`)
+	largeBodyURLPattern = regexp.MustCompile(`^https://(reading\.snssdk\.com|api5-normal(?:-[a-z0-9]+)?\.fqnovel\.com)/reading/bookapi/(search/tab|bookmall/(tab|cell/change)|directory/all_items)/v\?|^https://(reading\.snssdk\.com|api5-normal(?:-[a-z0-9]+)?\.fqnovel\.com)/novel/player/(?:multi_)?video_detail/v1/\?`)
 	// Lt() regex from REF L814: quote bare >=16-digit integers on id / *_id fields
 	longIDJSONPattern = regexp.MustCompile(`("(?:[A-Za-z0-9_]*_id|id)"\s*:\s*)(-?\d{16,})(\s*[,}\]])`)
 )

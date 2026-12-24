@@ -143,36 +143,48 @@ func TestEndToEndResolveWithRouteFallbackAndCaching(t *testing.T) {
 					"device_id_str": "4069772115853978"
 				}`)),
 			}, nil
-		case strings.Contains(r.URL.Path, "/novel/player/video_detail/v1/"):
-			// Must include the 6 signature headers
+		case strings.Contains(r.URL.Path, "/novel/player/multi_video_detail/v1/"):
+			// Must include the 6 signature headers + x-ss-stub + version 74932
 			for _, h := range []string{"x-gorgon", "x-khronos", "x-ladon", "x-argus", "x-helios", "x-medusa", "x-ss-stub"} {
 				if r.Header.Get(h) == "" {
-					t.Fatalf("missing header %s on video_detail", h)
+					t.Fatalf("missing header %s on multi_video_detail", h)
 				}
+			}
+			if r.URL.Query().Get("version_code") != "74932" || r.URL.Query().Get("version_name") != "7.4.9.32" {
+				t.Fatalf("expected 7.4.9.32 query params, got %s", r.URL.RawQuery)
 			}
 			return &http.Response{
 				StatusCode: 200,
 				Body: io.NopCloser(strings.NewReader(`{
 					"code": 0,
 					"data": {
-						"video_data": {
-							"series_id": "7701678491724418073",
-							"series_title": "二婚嫁对人，前夫悔破防",
-							"series_cover": "https://p3-novel.byteimg.com/novel-pic/abc~noop.image",
-							"episode_cnt": 2,
-							"video_list": [
-								{"vid": "7701680675979545625", "title": "第1集"},
-								{"vid": "7701680675979545626", "title": "第2集"}
-							]
+						"7701678491724418073": {
+							"video_data": {
+								"series_id": "7701678491724418073",
+								"series_title": "二婚嫁对人，前夫悔破防",
+								"series_cover": "https://p3-novel.byteimg.com/novel-pic/abc~noop.image",
+								"content_type": 1,
+								"episode_cnt": 2,
+								"video_list": [
+									{"vid": "7701680675979545625", "title": "第1集"},
+									{"vid": "7701680675979545626", "title": "第2集"}
+								]
+							}
 						}
 					}
 				}`)),
 			}, nil
-		case strings.Contains(r.URL.Path, "/novel/player/multi_video_model/v1/") && r.URL.Host == "api5-normal-sinfonlineb.fqnovel.com":
-			// Simulate primary route 502 so fallback route handles it
+		case strings.Contains(r.URL.Path, "/reading/bookapi/video_tab/multi_video_model/v") && r.URL.Host == "reading.snssdk.com":
+			// Primary video_tab route must strip x-medusa and simulate 502 so fallback host handles it
+			if r.Header.Get("x-medusa") != "" {
+				t.Fatalf("expected x-medusa to be stripped on primary video_tab route")
+			}
 			modelCalls.Add(1)
 			return &http.Response{StatusCode: 502, Body: io.NopCloser(strings.NewReader(""))}, nil
-		case strings.Contains(r.URL.Path, "/novel/player/multi_video_model/v1/") && r.URL.Host == "reading.snssdk.com":
+		case strings.Contains(r.URL.Path, "/reading/bookapi/video_tab/multi_video_model/v") && r.URL.Host == "api5-normal-sinfonlineb.fqnovel.com":
+			if r.Header.Get("x-medusa") != "" {
+				t.Fatalf("expected x-medusa to be stripped on fallback video_tab route")
+			}
 			modelCalls.Add(1)
 			innerModel, _ := json.Marshal(map[string]any{
 				"key_seed":    base64.StdEncoding.EncodeToString(seed),
@@ -191,9 +203,11 @@ func TestEndToEndResolveWithRouteFallbackAndCaching(t *testing.T) {
 			outer, _ := json.Marshal(map[string]any{
 				"code": 0,
 				"data": map[string]any{
-					"7701680675979545625": map[string]any{
-						"expire_time": expSec,
-						"video_model": string(innerModel),
+					"video_model_data": map[string]any{
+						"7701680675979545625": map[string]any{
+							"expire_time": expSec,
+							"video_model": string(innerModel),
+						},
 					},
 				},
 			})
@@ -486,5 +500,124 @@ func TestDiscoveryEndpointsAndCatalogSort(t *testing.T) {
 	var catHotResp gateway.APIResponse[gateway.CatalogData]
 	if err := json.Unmarshal(w.Body.Bytes(), &catHotResp); err != nil || catHotResp.Code != 0 || catHotResp.Data.List[0].Title != "热播短剧" {
 		t.Fatalf("catalog sort=hot failed: code=%d body=%s err=%v", w.Code, w.Body.String(), err)
+	}
+}
+
+func TestResolveRotatesGuestDeviceOnEmptyResponse(t *testing.T) {
+	wantKey := "982735c47051044342ede4ef5d3e8cb5"
+	seed := []byte("0123456789abcdef0123456789abcdef")
+	cdnURL := "https://v5-reading-video.qznovelvod.com/9fd7ad/6afae9ff/video/tos/cn/rotated.mp4?dy_q=1794807027"
+	expSec := time.Now().Add(5 * time.Minute).Unix()
+
+	var regCalls atomic.Int32
+	var badDevModelCalls atomic.Int32
+	var goodDevSinfcCalls atomic.Int32
+
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case strings.Contains(r.URL.Path, "/service/2/device_register/"):
+			n := regCalls.Add(1)
+			if n == 1 {
+				return &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(`{"install_id_str":"2301702292418859","device_id_str":"2301702292414763"}`)),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: 200,
+				Body:       io.NopCloser(strings.NewReader(`{"install_id_str":"2583177266990058","device_id_str":"2583177266740202"}`)),
+			}, nil
+		case strings.Contains(r.URL.Path, "/novel/player/multi_video_detail/v1/"):
+			return &http.Response{
+				StatusCode: 200,
+				Body: io.NopCloser(strings.NewReader(`{
+					"code": 0,
+					"data": {
+						"7718380788424641598": {
+							"video_data": {
+								"series_id": "7718380788424641598",
+								"series_title": "这个侯爷不一般",
+								"content_type": 1004,
+								"episode_cnt": 1,
+								"video_list": [
+									{"vid": "7718380874697296920", "title": "第1集"}
+								]
+							}
+						}
+					}
+				}`)),
+			}, nil
+		case strings.Contains(r.URL.Path, "/video_model") || strings.Contains(r.URL.Path, "/multi_video_model"):
+			did := r.URL.Query().Get("device_id")
+			// First guest device returns empty body on all video_model routes
+			if did == "2301702292414763" {
+				badDevModelCalls.Add(1)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			// Second guest device is sharded to sinfonlinec
+			if did == "2583177266740202" && r.URL.Host == "api5-normal-sinfonlinec.fqnovel.com" &&
+				strings.Contains(r.URL.Path, "/reading/bookapi/video_tab/multi_video_model/v") && r.Header.Get("x-medusa") == "" {
+				goodDevSinfcCalls.Add(1)
+				innerModel, _ := json.Marshal(map[string]any{
+					"key_seed":    base64.StdEncoding.EncodeToString(seed),
+					"expire_time": expSec,
+					"video_list": map[string]any{
+						"v1080": map[string]any{
+							"codec_type": "h264",
+							"vwidth":     1080,
+							"vheight":    1920,
+							"size":       5432100,
+							"spade_a":    makeSpadeA(wantKey),
+							"main_url":   makeSpadeURL(cdnURL, seed),
+						},
+					},
+				})
+				outer, _ := json.Marshal(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"video_model_data": map[string]any{
+							"7718380874697296920": map[string]any{
+								"expire_time": expSec,
+								"video_model": string(innerModel),
+							},
+						},
+					},
+				})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(outer))}, nil
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case r.Method == http.MethodHead && r.URL.Host == "v5-reading-video.qznovelvod.com":
+			return &http.Response{
+				StatusCode:    200,
+				ContentLength: 5432100,
+				Header:        http.Header{"Content-Type": []string{"video/mp4"}},
+				Body:          io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			t.Fatalf("unexpected upstream request: %s %s", r.Method, r.URL.String())
+			return nil, nil
+		}
+	})
+
+	handler := newTestServer(t, rt, nil)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/v1/resolve", strings.NewReader(`{"series_id":"7718380788424641598","episode_no":1}`))
+	req.Header.Set("Authorization", "Bearer test-secret-token")
+	req.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("expected HTTP 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var env gateway.APIResponse[gateway.ResolveData]
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal resolve: %v", err)
+	}
+	if env.Code != 0 || env.Data.PlayURL != cdnURL || env.Data.DecryptionKey != wantKey {
+		t.Fatalf("expected resolve success after guest device rotation, got %+v", env)
+	}
+	if regCalls.Load() != 2 || badDevModelCalls.Load() != int32(len(upstream.DefaultAppModelRoutes)) || goodDevSinfcCalls.Load() != 1 {
+		t.Fatalf("unexpected call counts: reg=%d badModel=%d goodSinfc=%d",
+			regCalls.Load(), badDevModelCalls.Load(), goodDevSinfcCalls.Load())
 	}
 }

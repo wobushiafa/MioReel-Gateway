@@ -2,8 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	gateway "mioreel-gateway/server"
@@ -19,15 +21,52 @@ type SeriesService struct {
 	devices  *device.Manager
 	upstream *upstream.HongguoClient
 	cache    *cache.TTLCache[gateway.SeriesData]
+
+	ctMu         sync.RWMutex
+	contentTypes map[string]int
 }
 
 func NewSeriesService(profiles *profile.Manager, devices *device.Manager, up *upstream.HongguoClient) *SeriesService {
 	return &SeriesService{
-		profiles: profiles,
-		devices:  devices,
-		upstream: up,
-		cache:    cache.NewTTLCache[gateway.SeriesData](512),
+		profiles:     profiles,
+		devices:      devices,
+		upstream:     up,
+		cache:        cache.NewTTLCache[gateway.SeriesData](512),
+		contentTypes: make(map[string]int),
 	}
+}
+
+// ContentType returns the cached upstream content_type for seriesID (e.g. 1004 for comic), or 1 by default.
+func (s *SeriesService) ContentType(seriesID string) int {
+	if s == nil {
+		return 1
+	}
+	seriesID = strings.TrimSpace(seriesID)
+	if seriesID == "" {
+		return 1
+	}
+	s.ctMu.RLock()
+	ct := s.contentTypes[seriesID]
+	s.ctMu.RUnlock()
+	if ct > 0 {
+		return ct
+	}
+	return 1
+}
+
+func (s *SeriesService) rememberContentType(seriesID string, ct int) {
+	if ct <= 0 || seriesID == "" {
+		return
+	}
+	s.ctMu.Lock()
+	if len(s.contentTypes) >= 1024 {
+		for k := range s.contentTypes {
+			delete(s.contentTypes, k)
+			break
+		}
+	}
+	s.contentTypes[seriesID] = ct
+	s.ctMu.Unlock()
 }
 
 func (s *SeriesService) GetSeries(ctx context.Context, source, seriesID string) (gateway.SeriesData, error) {
@@ -55,10 +94,14 @@ func (s *SeriesService) GetSeries(ctx context.Context, source, seriesID string) 
 
 	data, err := s.upstream.FetchDetailRaw(ctx, s.profiles.Current(), dev, seriesID, deadline)
 	if err != nil || data == nil || len(data.VideoList) == 0 {
-		// Fallback to web detail page if app API didn't yield episodes
-		if webData, webErr := s.upstream.FetchDetailWebFallback(ctx, seriesID); webErr == nil && webData != nil && len(webData.VideoList) > 0 {
-			data = webData
-			err = nil
+		var ue *upstream.UpstreamError
+		isRejected := errors.As(err, &ue) && ue.Code == "DETAIL_REJECTED"
+		// Fallback to web detail page only if app API failed recoverably (not explicit rejection)
+		if !isRejected {
+			if webData, webErr := s.upstream.FetchDetailWebFallback(ctx, seriesID); webErr == nil && webData != nil && len(webData.VideoList) > 0 {
+				data = webData
+				err = nil
+			}
 		}
 	}
 	if err != nil {
@@ -66,6 +109,9 @@ func (s *SeriesService) GetSeries(ctx context.Context, source, seriesID string) 
 	}
 	if data == nil || len(data.VideoList) == 0 {
 		return gateway.SeriesData{}, NewNotFound("剧集或分集不存在 (upstream=MISSING_EPISODE)", "MISSING_EPISODE")
+	}
+	if int(data.ContentType) > 0 {
+		s.rememberContentType(seriesID, int(data.ContentType))
 	}
 
 	episodes := make([]gateway.EpisodeInfo, 0, len(data.VideoList))

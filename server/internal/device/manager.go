@@ -23,9 +23,10 @@ const deviceRegisterURL = "https://log.snssdk.com/service/2/device_register/?aid
 var idDigitsPattern = regexp.MustCompile(`^\d{10,24}$`)
 
 type persistedDevice struct {
-	IID      string `json:"iid"`
-	DeviceID string `json:"device_id"`
-	CDID     string `json:"cdid"`
+	IID        string `json:"iid"`
+	DeviceID   string `json:"device_id"`
+	CDID       string `json:"cdid"`
+	AppVersion string `json:"app_version,omitempty"`
 }
 
 // Manager handles guest device registration, validation, in-flight deduplication, and persistence.
@@ -64,10 +65,25 @@ func (m *Manager) Ready() bool {
 func (m *Manager) Reset() {
 	m.mu.Lock()
 	m.cached = nil
-	m.mu.Unlock()
 	if m.storePath != "" {
 		_ = os.Remove(m.storePath)
 	}
+	m.mu.Unlock()
+}
+
+// Rotate invalidates the cached guest device only if it still matches failed, then
+// returns a newly registered (or already rotated) device. Concurrent callers failing on
+// the same device share a single re-registration instead of repeatedly resetting.
+func (m *Manager) Rotate(ctx context.Context, failed signer.Device, deadline time.Time) (signer.Device, error) {
+	m.mu.Lock()
+	if m.cached != nil && *m.cached == failed {
+		m.cached = nil
+		if m.storePath != "" {
+			_ = os.Remove(m.storePath)
+		}
+	}
+	m.mu.Unlock()
+	return m.Get(ctx, deadline)
 }
 
 // Get returns a valid device triple, registering a new guest session if needed.
@@ -139,10 +155,10 @@ func (m *Manager) register(ctx context.Context, deadline time.Time) (signer.Devi
 			"aid":                   8662,
 			"app_name":              "novelread",
 			"package":               "com.phoenix.read",
-			"app_version":           "7.3.9.32",
-			"version_code":          73932,
-			"update_version_code":   73932,
-			"manifest_version_code": 73932,
+			"app_version":           signer.AppVersionName,
+			"version_code":          74932,
+			"update_version_code":   74932,
+			"manifest_version_code": 74932,
 			"sdk_version":           "6.18.0",
 			"device_platform":       "android",
 			"os":                    "Android",
@@ -222,6 +238,15 @@ func (m *Manager) loadFromDisk() {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return
 	}
+	if p.AppVersion != signer.AppVersionName {
+		if m.logger != nil {
+			m.logger.Info("discarding persisted guest device from outdated app version",
+				slog.String("stored_version", p.AppVersion),
+				slog.String("current_version", signer.AppVersionName),
+			)
+		}
+		return
+	}
 	dev := signer.Device{IID: p.IID, DeviceID: p.DeviceID, CDID: p.CDID}
 	if isValidDevice(dev) {
 		m.cached = &dev
@@ -236,9 +261,10 @@ func (m *Manager) saveToDisk(dev signer.Device) {
 		return
 	}
 	raw, err := json.MarshalIndent(persistedDevice{
-		IID:      dev.IID,
-		DeviceID: dev.DeviceID,
-		CDID:     dev.CDID,
+		IID:        dev.IID,
+		DeviceID:   dev.DeviceID,
+		CDID:       dev.CDID,
+		AppVersion: signer.AppVersionName,
 	}, "", "  ")
 	if err != nil {
 		return
