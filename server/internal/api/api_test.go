@@ -106,19 +106,19 @@ func newTestServer(t *testing.T, rt http.RoundTripper, cfgMod func(*config.Confi
 	danmakuSvc := service.NewDanmakuService(profMgr, devMgr, hgCli)
 
 	return NewHandler(ServerDeps{
-		Config:   cfg,
-		Logger:   logger,
-		Metrics:  metrics,
-		Profiles: profMgr,
-		Devices:  devMgr,
+		Config:    cfg,
+		Logger:    logger,
+		Metrics:   metrics,
+		Profiles:  profMgr,
+		Devices:   devMgr,
 		Upstream:  hgCli,
 		Catalog:   catalogSvc,
 		Discovery: discoverySvc,
 		Series:    seriesSvc,
-		Resolve:  resolveSvc,
-		Search:   searchSvc,
-		Danmaku:  danmakuSvc,
-		Media:    mediaSvc,
+		Resolve:   resolveSvc,
+		Search:    searchSvc,
+		Danmaku:   danmakuSvc,
+		Media:     mediaSvc,
 	})
 }
 

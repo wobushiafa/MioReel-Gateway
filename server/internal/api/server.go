@@ -16,19 +16,19 @@ import (
 
 // ServerDeps groups dependencies needed to assemble the gateway HTTP handler.
 type ServerDeps struct {
-	Config   config.Config
-	Logger   *slog.Logger
-	Metrics  *observability.Metrics
-	Profiles *profile.Manager
-	Devices  *device.Manager
+	Config    config.Config
+	Logger    *slog.Logger
+	Metrics   *observability.Metrics
+	Profiles  *profile.Manager
+	Devices   *device.Manager
 	Upstream  *upstream.HongguoClient
 	Catalog   *service.CatalogService
 	Discovery *service.DiscoveryService
 	Series    *service.SeriesService
-	Resolve  *service.ResolveService
-	Search   *service.SearchService
-	Danmaku  *service.DanmakuService
-	Media    *service.MediaService
+	Resolve   *service.ResolveService
+	Search    *service.SearchService
+	Danmaku   *service.DanmakuService
+	Media     *service.MediaService
 }
 
 // NewHandler constructs the complete HTTP router and middleware stack.

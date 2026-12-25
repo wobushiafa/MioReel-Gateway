@@ -26,10 +26,10 @@ type Handlers struct {
 	catalog   *service.CatalogService
 	discovery *service.DiscoveryService
 	series    *service.SeriesService
-	resolve *service.ResolveService
-	search  *service.SearchService
-	danmaku *service.DanmakuService
-	media   *service.MediaService
+	resolve   *service.ResolveService
+	search    *service.SearchService
+	danmaku   *service.DanmakuService
+	media     *service.MediaService
 }
 
 func (h *Handlers) Health(w http.ResponseWriter, r *http.Request) {

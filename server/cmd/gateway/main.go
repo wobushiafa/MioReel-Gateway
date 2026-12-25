@@ -75,19 +75,19 @@ func main() {
 	danmakuSvc := service.NewDanmakuService(profileMgr, deviceMgr, hongguoCli)
 
 	handler := api.NewHandler(api.ServerDeps{
-		Config:   cfg,
-		Logger:   logger,
-		Metrics:  metrics,
-		Profiles: profileMgr,
-		Devices:  deviceMgr,
+		Config:    cfg,
+		Logger:    logger,
+		Metrics:   metrics,
+		Profiles:  profileMgr,
+		Devices:   deviceMgr,
 		Upstream:  hongguoCli,
 		Catalog:   catalogSvc,
 		Discovery: discoverySvc,
 		Series:    seriesSvc,
-		Resolve:  resolveSvc,
-		Search:   searchSvc,
-		Danmaku:  danmakuSvc,
-		Media:    mediaSvc,
+		Resolve:   resolveSvc,
+		Search:    searchSvc,
+		Danmaku:   danmakuSvc,
+		Media:     mediaSvc,
 	})
 
 	srv := &http.Server{
