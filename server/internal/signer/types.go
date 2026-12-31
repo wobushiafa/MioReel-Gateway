@@ -104,6 +104,7 @@ type ProduceResult struct {
 	Proto     []byte
 	Body      []byte
 	Query     string
+	Flags     [2]byte
 	Signature string // x-medusa base64
 }
 

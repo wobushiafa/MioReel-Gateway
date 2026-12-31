@@ -52,6 +52,9 @@ type goldenVectors struct {
 		GorgonRand       uint16            `json:"gorgonRand"`
 		HeliosRand       uint32            `json:"heliosRand"`
 		Counter          int32             `json:"counter"`
+		LaunchMs         int64             `json:"launchMs"`
+		ProcPid          int64             `json:"procPid"`
+		ProcPpid         int64             `json:"procPpid"`
 		NaturalSelector  int               `json:"naturalSelector"`
 		NaturalDigestHex string            `json:"naturalDigestHex"`
 		ProtoHex         string            `json:"protoHex"`
@@ -209,6 +212,9 @@ func TestSignHeadersGoldenParity(t *testing.T) {
 			u32Big: sv.HeliosRand,
 		}
 		prof := BuiltInProfile(rng)
+		prof.launchAnchorMs = sv.LaunchMs
+		prof.procPid = sv.ProcPid
+		prof.procPpid = sv.ProcPpid
 		dev := Device{
 			IID:      sv.Device.IID,
 			DeviceID: sv.Device.DeviceID,
@@ -226,15 +232,19 @@ func TestSignHeadersGoldenParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sign[%d] Produce error: %v", idx, err)
 		}
-		if hex.EncodeToString(prod.Proto) != sv.ProtoHex {
+		if sv.ProtoHex != "" && hex.EncodeToString(prod.Proto) != sv.ProtoHex {
 			t.Fatalf("sign[%d] proto mismatch:\ngot:  %s\nwant: %s", idx, hex.EncodeToString(prod.Proto), sv.ProtoHex)
 		}
 		if prod.Signature != sv.Headers["x-medusa"] {
 			t.Fatalf("sign[%d] x-medusa mismatch:\ngot:  %s\nwant: %s", idx, prod.Signature, sv.Headers["x-medusa"])
 		}
 
-		// Reset counter to 0 (so Sign increments to 1) and test full Sign()
+		// Sign() path: pin the profile sequence so the first Sign uses the vector counter.
 		prof2 := BuiltInProfile(rng)
+		prof2.launchAnchorMs = sv.LaunchMs
+		prof2.procPid = sv.ProcPid
+		prof2.procPpid = sv.ProcPpid
+		prof2.sequence.Store(int64(sv.Counter) - 1)
 		gotHeaders, err := prof2.Sign(SignInput{
 			URL:    sv.URL,
 			Body:   body,

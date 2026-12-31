@@ -16,7 +16,7 @@ import (
 	"mioreel-gateway/server/internal/signer"
 )
 
-// DefaultUpstreamOrigins lists the upstream API origins in fallback order (THLRedGuo origins + sinfonlinec IDC shard).
+// DefaultUpstreamOrigins lists the upstream API origins in fallback order.
 var DefaultUpstreamOrigins = []string{
 	"https://reading.snssdk.com",
 	"https://api5-normal-sinfonlineb.fqnovel.com",
@@ -30,6 +30,7 @@ type AppModelRoute struct {
 	URL         string
 	Single      bool
 	BookAPI     bool
+	V5          bool
 	StripMedusa bool
 }
 
@@ -37,14 +38,19 @@ func (r AppModelRoute) sameAs(other AppModelRoute) bool {
 	return r.URL == other.URL &&
 		r.Single == other.Single &&
 		r.BookAPI == other.BookAPI &&
+		r.V5 == other.V5 &&
 		r.StripMedusa == other.StripMedusa
 }
 
-// DefaultAppModelRoutes matches THLRedGuo 7.4.9.32 + 0c572afe playback model routing plus sinfonlinec IDC shard:
-// 1-5: GET /reading/bookapi/video_tab/multi_video_model/v without x-medusa across all 5 origins
-// 6:   GET /reading/bookapi/video_tab/multi_video_model/v with x-medusa on primary origin
-// 7-9: POST /novel/player/multi_video_model/v1/ and /video_model/v1/ legacy fallbacks
+// DefaultAppModelRoutes matches reference-hongguo-v26.js appModelRoutes (REF L303227):
+// 1-2:   POST /novel/player/multi_video_model/player/v1 v5 channel (gzip body, ordered pairs)
+// 3-7:   GET /reading/bookapi/video_tab/multi_video_model/v (x-medusa stripped except primary)
+// 8:     GET /reading/bookapi/video_tab/multi_video_model/v with x-medusa on primary origin
+// 9-11:  POST /novel/player/multi_video_model/v1/ and /video_model/v1/ legacy fallbacks
+// sinfonlinec entries extend the v26 route list with the extra IDC shard used by this gateway.
 var DefaultAppModelRoutes = []AppModelRoute{
+	{URL: "https://api5-normal-sinfonlinea.fqnovel.com/novel/player/multi_video_model/player/v1", V5: true},
+	{URL: "https://reading.snssdk.com/novel/player/multi_video_model/player/v1", V5: true},
 	{URL: "https://reading.snssdk.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
 	{URL: "https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
 	{URL: "https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/video_tab/multi_video_model/v", BookAPI: true, StripMedusa: true},
@@ -189,6 +195,69 @@ func defaultBizParam() bizParam {
 	}
 }
 
+// REF L306821: the v5 channel posts device_level 1 plus disable_video_relate_book.
+type v5BizParam struct {
+	DetailPageVersion      int  `json:"detail_page_version"`
+	DeviceLevel            int  `json:"device_level"`
+	DisableDiggStat        bool `json:"disable_digg_stat"`
+	DisableVideoRelateBook bool `json:"disable_video_relate_book"`
+	NeedAllVideoDefinition bool `json:"need_all_video_definition"`
+	NeedMP4Align           bool `json:"need_mp4_align"`
+	UseOSPlayer            bool `json:"use_os_player"`
+	UseServerDNS           bool `json:"use_server_dns"`
+	VideoPlatform          int  `json:"video_platform"`
+}
+
+func defaultV5BizParam() v5BizParam {
+	return v5BizParam{
+		DetailPageVersion:      0,
+		DeviceLevel:            1,
+		DisableDiggStat:        false,
+		DisableVideoRelateBook: false,
+		NeedAllVideoDefinition: true,
+		NeedMP4Align:           false,
+		UseOSPlayer:            false,
+		UseServerDNS:           false,
+		VideoPlatform:          1024,
+	}
+}
+
+// playbackV5Pairs implements buildPlaybackV5Pairs (REF L304749): the ordered query pair list
+// for the v5 route, keyed with the v5 version code and carrying no ts parameter.
+func playbackV5Pairs(dev signer.Device) []signer.QueryKV {
+	return []signer.QueryKV{
+		{Key: "device_platform", Value: "android"},
+		{Key: "os", Value: "android"},
+		{Key: "ssmix", Value: "a"},
+		{Key: "_rticket", Value: ""},
+		{Key: "cdid", Value: dev.CDID},
+		{Key: "channel", Value: "update_64"},
+		{Key: "aid", Value: "8662"},
+		{Key: "app_name", Value: "novelread"},
+		{Key: "version_code", Value: signer.PlaybackV5VersionCode},
+		{Key: "version_name", Value: signer.PlaybackV5VersionName},
+		{Key: "manifest_version_code", Value: signer.PlaybackV5VersionCode},
+		{Key: "update_version_code", Value: signer.PlaybackV5VersionCode},
+		{Key: "resolution", Value: "1280*2772"},
+		{Key: "dpi", Value: "520"},
+		{Key: "device_type", Value: "25053RT47C"},
+		{Key: "device_brand", Value: "Redmi"},
+		{Key: "language", Value: "zh"},
+		{Key: "os_api", Value: "36"},
+		{Key: "os_version", Value: "16"},
+		{Key: "ac", Value: "wifi"},
+		{Key: "host_abi", Value: "arm64-v8a"},
+		{Key: "dragon_device_type", Value: "phone"},
+		{Key: "pv_player", Value: signer.PlaybackV5VersionCode},
+		{Key: "compliance_status", Value: "0"},
+		{Key: "need_personal_recommend", Value: "1"},
+		{Key: "player_so_load", Value: "1"},
+		{Key: "is_android_pad_screen", Value: "0"},
+		{Key: "iid", Value: dev.IID},
+		{Key: "device_id", Value: dev.DeviceID},
+	}
+}
+
 type videoModelResponse struct {
 	Code    json.RawMessage            `json:"code"`
 	CapCode json.RawMessage            `json:"Code"`
@@ -244,6 +313,17 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 	if contentType <= 0 {
 		contentType = 1
 	}
+	// REF L306821: 1003 collapses to 1001, and 1001/1006 skip the bookApi routes entirely.
+	effectiveContentType := contentType
+	if effectiveContentType == 1003 {
+		effectiveContentType = 1001
+	}
+	skipBookAPI := effectiveContentType == 1001 || effectiveContentType == 1006
+	mixedKey := strconv.Itoa(effectiveContentType)
+	if effectiveContentType == 0 {
+		mixedKey = "1004"
+	}
+
 	routes := c.orderedRoutes()
 	var lastErr error
 
@@ -253,6 +333,9 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 		}
 		if !time.Now().Before(deadline) {
 			break
+		}
+		if route.BookAPI && skipBookAPI {
+			continue
 		}
 		if idx > 0 && c.metrics != nil {
 			c.metrics.IncUpstreamFallback()
@@ -266,7 +349,24 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 		var method string
 		var signed signer.SignedRequest
 		var err error
-		if route.BookAPI {
+		if route.V5 {
+			method = "POST"
+			bodyPayload := map[string]any{
+				"biz_param": defaultV5BizParam(),
+				"mixed_video_id_map": map[string][]string{
+					mixedKey: {videoID},
+				},
+				"dr_scene": "player",
+			}
+			bodyBytes, marshalErr := json.Marshal(bodyPayload)
+			if marshalErr != nil {
+				return nil, routeHost, &UpstreamError{Code: "INVALID_RESPONSE", Message: marshalErr.Error(), Err: marshalErr}
+			}
+			signed, err = signer.BuildV5SignedRequest(prof, bodyBytes, route.URL, playbackV5Pairs(dev), dev, time.Now())
+			if err != nil {
+				return nil, routeHost, err
+			}
+		} else if route.BookAPI {
 			method = "GET"
 			biz := defaultBizParam()
 			query := []signer.QueryKV{
@@ -281,6 +381,8 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 			if err != nil {
 				return nil, routeHost, err
 			}
+			// REF L308400: bookApi GET carries lc:101 alongside the (optionally stripped) signature headers.
+			signed.Headers["lc"] = "101"
 			if route.StripMedusa {
 				delete(signed.Headers, "x-medusa")
 			}
@@ -290,14 +392,14 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 			if route.Single {
 				bodyPayload = map[string]any{
 					"video_id":     videoID,
-					"content_type": contentType,
+					"content_type": effectiveContentType,
 					"biz_param":    defaultBizParam(),
 				}
 			} else {
 				bodyPayload = map[string]any{
 					"biz_param": defaultBizParam(),
 					"mixed_video_id_map": map[string][]string{
-						strconv.Itoa(contentType): {videoID},
+						mixedKey: {videoID},
 					},
 				}
 			}
@@ -363,18 +465,22 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 			continue
 		}
 
+		// REF L309900: entry lookup order is entries[videoID] ?? entries[contentType][videoID] ?? entries["1004"][videoID].
 		var entryRaw json.RawMessage
-		if route.BookAPI {
-			var entries map[string]json.RawMessage
-			if rawMap, ok := resp.Data["video_model_data"]; ok && len(rawMap) > 0 && string(rawMap) != "null" {
-				if err := json.Unmarshal(rawMap, &entries); err == nil {
-					entryRaw = entries[videoID]
-				}
-			}
-		} else if route.Single {
+		if route.Single {
 			entryRaw, _ = json.Marshal(resp.Data)
 		} else {
-			entryRaw = resp.Data[videoID]
+			var entries map[string]json.RawMessage
+			if route.BookAPI {
+				if rawMap, ok := resp.Data["video_model_data"]; ok && len(rawMap) > 0 && string(rawMap) != "null" {
+					if err := json.Unmarshal(rawMap, &entries); err != nil {
+						entries = nil
+					}
+				}
+			} else {
+				entries = resp.Data
+			}
+			entryRaw = lookupVideoModelEntry(entries, videoID, strconv.Itoa(effectiveContentType))
 		}
 		if len(entryRaw) == 0 || string(entryRaw) == "null" {
 			lastErr = &UpstreamError{Code: "MISSING_MODEL", Message: "missing entry for video_id"}
@@ -431,6 +537,26 @@ func (c *HongguoClient) FetchVideoModelWithContentType(ctx context.Context, prof
 		return nil, "", &cp
 	}
 	return nil, "", &UpstreamError{Code: "ETIMEDOUT", Message: "all video_model routes timed out or exhausted", RoutesExhausted: true}
+}
+
+func lookupVideoModelEntry(entries map[string]json.RawMessage, videoID, contentTypeKey string) json.RawMessage {
+	if len(entries) == 0 {
+		return nil
+	}
+	if raw, ok := entries[videoID]; ok && len(raw) > 0 && string(raw) != "null" {
+		return raw
+	}
+	for _, key := range []string{contentTypeKey, "1004"} {
+		if raw, ok := entries[key]; ok && len(raw) > 0 && string(raw) != "null" {
+			var bucket map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &bucket); err == nil {
+				if entry, ok := bucket[videoID]; ok && len(entry) > 0 && string(entry) != "null" {
+					return entry
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func decodeVideoModelField(raw json.RawMessage) (*resolver.VideoModel, error) {
@@ -749,7 +875,7 @@ func (c *HongguoClient) fetchDirectoryAllItems(ctx context.Context, prof *signer
 	return nil, &UpstreamError{Code: "ETIMEDOUT", Message: "directory/all_items timed out"}
 }
 
-// FetchDetailRaw implements THLRedGuo 7.4.9.32 + 0c572afe detail routing:
+// FetchDetailRaw fetches series detail with multi-route fallback:
 // 1. POST /novel/player/multi_video_detail/v1/ (v5 signer, switching to cached legacy v3 signer on empty/recoverable response across 4 origins)
 // 2. GET /reading/bookapi/directory/all_items/v (also used on single-series code 101000 rejection)
 // 3. POST /novel/player/video_detail/v1/ fallback

@@ -2,7 +2,9 @@ package signer
 
 import (
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
+	"hash/crc32"
 	"strconv"
 	"strings"
 	"time"
@@ -11,8 +13,13 @@ import (
 const (
 	AppVersionCode = "74932"
 	AppVersionName = "7.4.9.32"
-	// AppUserAgent matches THLRedGuo 7.4.9.32 dt.
+	// AppUserAgent is the upstream Android client User-Agent for 7.4.9.32.
 	AppUserAgent = "com.phoenix.read/74932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+
+	// REF L304275: playback v5 route masquerades as 7.4.3.32 with its own TTNet build stamps.
+	PlaybackV5VersionCode = "74332"
+	PlaybackV5VersionName = "7.4.3.32"
+	PlaybackV5UserAgent   = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
 )
 
 // SignedRequest holds the fully constructed URL, headers, and optional body for an upstream call.
@@ -63,6 +70,81 @@ func BuildSignedRequest(prof *Profile, body []byte, endpoint string, extraParams
 	}
 
 	return assembleSignedRequest(fullURL, bodyCopy, rticket, sigHeaders), nil
+}
+
+// BuildV5SignedRequest implements Ht(body, endpoint, {}, device, {gzip:true, orderedPairs}) from REF L287763
+// for the playback v5 route: the digest body is the gzip bytes actually sent, the URL query is
+// the ordered pair list (no ts), and the _rticket value is rewritten per selector retry.
+func BuildV5SignedRequest(prof *Profile, jsonBody []byte, endpoint string, orderedPairs []QueryKV, dev Device, now time.Time) (SignedRequest, error) {
+	if prof == nil {
+		return SignedRequest{}, ErrMissingConfiguration
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	bodyCopy := GzipStoredDeflate(jsonBody)
+	epoch := uint32(now.Unix())
+	baseMs := now.UnixMilli()
+
+	var rticket int64
+	var fullURL string
+	for x := int64(0); x < 32; x++ {
+		rticket = baseMs + x
+		pairs := make([]QueryKV, len(orderedPairs))
+		copy(pairs, orderedPairs)
+		for i := range pairs {
+			if pairs[i].Key == "_rticket" {
+				pairs[i].Value = strconv.FormatInt(rticket, 10)
+			}
+		}
+		fullURL = endpoint + "?" + EncodeQuery(pairs)
+		if CheckSelectorMod3(fullURL, bodyCopy, epoch) != 1 {
+			break
+		}
+	}
+
+	sigHeaders, err := prof.Sign(SignInput{
+		URL:    fullURL,
+		Body:   bodyCopy,
+		Epoch:  epoch,
+		Device: dev,
+	})
+	if err != nil {
+		return SignedRequest{}, err
+	}
+
+	req := assembleSignedRequestWith(fullURL, bodyCopy, rticket, sigHeaders, PlaybackV5UserAgent, "application/json; charset=utf-8")
+	req.Headers["Content-Encoding"] = "gzip"
+	return req, nil
+}
+
+// GzipStoredDeflate reproduces gzipJsonBytes (REF L286968): a valid gzip stream built from
+// stored (uncompressed) deflate blocks, so sent bytes stay byte-identical to the digested bytes.
+func GzipStoredDeflate(src []byte) []byte {
+	out := make([]byte, 0, len(src)+len(src)/65535*5+23)
+	out = append(out, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03)
+	off := 0
+	for off < len(src) || off == 0 {
+		n := len(src) - off
+		if n > 65535 {
+			n = 65535
+		}
+		fin := byte(0)
+		if off+n >= len(src) {
+			fin = 1
+		}
+		nlen := ^uint16(n)
+		out = append(out, fin, byte(n), byte(n>>8), byte(nlen), byte(nlen>>8))
+		out = append(out, src[off:off+n]...)
+		off += n
+		if len(src) == 0 {
+			break
+		}
+	}
+	crc := crc32.ChecksumIEEE(src)
+	out = binary.LittleEndian.AppendUint32(out, crc)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(src)))
+	return out
 }
 
 // BuildLegacySignedRequest constructs a signed request using the legacy v04.06.04 signer (Wi/eo/Qi).
@@ -140,10 +222,14 @@ func buildSignedURL(endpoint string, body []byte, extraParams []QueryKV, dev Dev
 }
 
 func assembleSignedRequest(fullURL string, bodyCopy []byte, rticket int64, sigHeaders SignHeaders) SignedRequest {
+	return assembleSignedRequestWith(fullURL, bodyCopy, rticket, sigHeaders, AppUserAgent, "application/json; charset=UTF-8")
+}
+
+func assembleSignedRequestWith(fullURL string, bodyCopy []byte, rticket int64, sigHeaders SignHeaders, userAgent, contentType string) SignedRequest {
 	headers := map[string]string{
-		"User-Agent":                AppUserAgent,
+		"User-Agent":                userAgent,
 		"Accept":                    "application/json; charset=utf-8,application/x-protobuf",
-		"Content-Type":              "application/json; charset=UTF-8",
+		"Content-Type":              contentType,
 		"x-xs-from-web":             "0",
 		"x-ss-req-ticket":           strconv.FormatInt(rticket, 10),
 		"x-tt-request-tag":          "t=0;n=0",

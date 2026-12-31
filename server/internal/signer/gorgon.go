@@ -39,8 +39,10 @@ func weirdRC4(data []byte, key []byte) []byte {
 	return out
 }
 
-// publicProfileGorgon implements PublicProfileGorgon (REF L968).
-func publicProfileGorgon(query string, body []byte, epoch uint32, rand16 uint16) string {
+// publicProfileGorgon implements PublicProfileGorgon (REF L278975); flags come from the
+// produce step ([0,0] with a medusa device block, [8,0] or [64,1] without).
+func publicProfileGorgon(query string, body []byte, epoch uint32, rand16 uint16, flags [2]byte) string {
+	f0, f1 := flags[0]&255, flags[1]&255
 	var o [20]byte
 	qSum := md5.Sum([]byte(query))
 	copy(o[0:4], qSum[0:4])
@@ -52,7 +54,7 @@ func publicProfileGorgon(query string, body []byte, epoch uint32, rand16 uint16)
 	binary.LittleEndian.PutUint32(o[12:16], 67764992)
 	binary.BigEndian.PutUint32(o[16:20], epoch)
 
-	a := [8]byte{74, 64, 22, byte(rand16 >> 8), 71, 108, 1, byte(rand16)}
+	a := [8]byte{74, f0, 22, byte(rand16 >> 8), 71, 108, f1, byte(rand16)}
 	c := weirdRC4(o[:], a[:])
 
 	for s := 0; s < len(c); s++ {
@@ -68,7 +70,7 @@ func publicProfileGorgon(query string, body []byte, epoch uint32, rand16 uint16)
 
 	out := make([]byte, 6+len(c))
 	out[0], out[1] = 0x84, 0x04
-	out[2], out[3], out[4], out[5] = byte(rand16), byte(rand16>>8), 64, 1
+	out[2], out[3], out[4], out[5] = byte(rand16), byte(rand16>>8), f0, f1
 	copy(out[6:], c)
 	return hex.EncodeToString(out)
 }

@@ -28,6 +28,7 @@ import (
 	"mioreel-gateway/server/internal/observability"
 	"mioreel-gateway/server/internal/profile"
 	"mioreel-gateway/server/internal/service"
+	"mioreel-gateway/server/internal/signer"
 	"mioreel-gateway/server/internal/upstream"
 )
 
@@ -143,6 +144,22 @@ func TestEndToEndResolveWithRouteFallbackAndCaching(t *testing.T) {
 					"device_id_str": "4069772115853978"
 				}`)),
 			}, nil
+		case strings.Contains(r.URL.Path, "/novel/player/multi_video_model/player/v1"):
+			// v5 playback channel runs first: verify its wire shape, then return empty so the
+			// bookApi fallback chain below still gets exercised.
+			if r.Method != http.MethodPost {
+				t.Fatalf("v5 playback request must be POST, got %s", r.Method)
+			}
+			if r.Header.Get("Content-Encoding") != "gzip" {
+				t.Fatalf("v5 playback request missing Content-Encoding: gzip")
+			}
+			if r.Header.Get("User-Agent") != signer.PlaybackV5UserAgent {
+				t.Fatalf("v5 playback request wrong User-Agent: %s", r.Header.Get("User-Agent"))
+			}
+			if r.URL.Query().Get("version_code") != "74332" {
+				t.Fatalf("v5 playback request must carry version_code=74332, got %s", r.URL.RawQuery)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
 		case strings.Contains(r.URL.Path, "/novel/player/multi_video_detail/v1/"):
 			// Must include the 6 signature headers + x-ss-stub + version 74932
 			for _, h := range []string{"x-gorgon", "x-khronos", "x-ladon", "x-argus", "x-helios", "x-medusa", "x-ss-stub"} {
@@ -527,6 +544,11 @@ func TestResolveRotatesGuestDeviceOnEmptyResponse(t *testing.T) {
 				StatusCode: 200,
 				Body:       io.NopCloser(strings.NewReader(`{"install_id_str":"2583177266990058","device_id_str":"2583177266740202"}`)),
 			}, nil
+		case strings.Contains(r.URL.Path, "/novel/player/multi_video_model/player/v1"):
+			if r.URL.Query().Get("device_id") == "2301702292414763" {
+				badDevModelCalls.Add(1)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
 		case strings.Contains(r.URL.Path, "/novel/player/multi_video_detail/v1/"):
 			return &http.Response{
 				StatusCode: 200,

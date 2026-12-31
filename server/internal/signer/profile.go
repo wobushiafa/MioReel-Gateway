@@ -4,12 +4,15 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/md5"
+	crand "crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"regexp"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -30,6 +33,12 @@ type Profile struct {
 	sdkVersion string
 	rand       RandSource
 	sequence   atomic.Int64
+
+	// REF L281832: process-scoped medusa environment state, seeded once per profile
+	// from an entropy source independent of the per-signature RandSource stream.
+	launchAnchorMs int64
+	procPid        int64
+	procPpid       int64
 }
 
 // BuiltInConfiguration returns the embedded fallback configuration (REF L1000).
@@ -52,12 +61,33 @@ func NewSigningProfile(cfg Configuration, sdkVersion string, randSrc RandSource)
 	}
 	idCopy := append([]byte(nil), cfg.ID...)
 	matCopy := append([]byte(nil), cfg.Material...)
-	return &Profile{
+	p := &Profile{
 		id:         idCopy,
 		material:   matCopy,
 		sdkVersion: sdkVersion,
 		rand:       randSrc,
-	}, nil
+	}
+	p.initMedusaEnv()
+	return p, nil
+}
+
+// initMedusaEnv seeds the process environment block (launch anchor, pid/ppid, starting
+// sequence) the way the reference implementation does with Math.random at profile creation.
+func (p *Profile) initMedusaEnv() {
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		now := time.Now().UnixMilli()
+		p.launchAnchorMs = now
+		p.procPid = 3000 + now%25000
+		p.procPpid = 500 + now%700
+		p.sequence.Store(20 + now%100)
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	p.launchAnchorMs = nowMs
+	p.procPid = 3000 + int64(binary.LittleEndian.Uint32(b[0:4])%25000)
+	p.procPpid = 500 + int64(binary.LittleEndian.Uint32(b[4:8])%700)
+	p.sequence.Store(20 + int64(binary.LittleEndian.Uint32(b[4:8])%100))
 }
 
 // BuiltInProfile returns a Profile initialized with the built-in fallback material.
@@ -118,26 +148,47 @@ func (p *Profile) Produce(in ProduceInput) (ProduceResult, error) {
 	}
 
 	state := make([]byte, 0, 32)
-	state = appendProfileInteger(state, 1, counter)
-	state = appendProfileInteger(state, 2, 694367)
-	state = appendProfileInteger(state, 3, 694367)
-	state = appendProfileInteger(state, 5, 694367)
+	flags := make([]byte, 8)
+	nowMs := int64(in.Epoch)*1000 + int64(in.Randoms[0]%1000)
+	devBlock := buildMedusaDeviceBlock(in.Device.DeviceID, p.launchAnchorMs, query, nowMs)
+	if devBlock != nil {
+		state = appendProfileInteger(state, 1, counter)
+		state = appendProfileInteger(state, 2, 5)
+		state = appendProfileInteger(state, 3, 694367)
+		state = appendProfileInteger(state, 5, 694367)
+	} else {
+		flags[0] = 8
+		state = appendProfileInteger(state, 1, counter)
+		state = appendProfileInteger(state, 2, 694367)
+		state = appendProfileInteger(state, 3, 694367)
+		state = appendProfileInteger(state, 5, 694367)
+	}
 
-	proto := make([]byte, 0, 256)
+	proto := make([]byte, 0, 512)
 	proto = appendProfileBytes(proto, 1, protoMagicField1)
 	proto = appendProfileInteger(proto, 2, 5)
 	proto = appendProfileInteger(proto, 3, int64(in.Randoms[0]))
 	proto = appendProfileBytes(proto, 4, []byte("8662"))
 	proto = appendProfileBytes(proto, 5, []byte(in.Device.DeviceID))
 	proto = appendProfileBytes(proto, 6, p.id)
+	if devBlock != nil && devBlock.appVer != "" && devBlock.appVer != "!notset!" {
+		proto = appendProfileBytes(proto, 7, []byte(devBlock.appVer))
+	}
 	proto = appendProfileBytes(proto, 8, []byte(p.sdkVersion))
 	proto = appendProfileInteger(proto, 9, 67764992)
-	proto = appendProfileBytes(proto, 10, make([]byte, 8))
+	proto = appendProfileBytes(proto, 10, flags)
 	proto = appendProfileInteger(proto, 12, int64(in.Epoch))
 	proto = appendProfileBytes(proto, 13, digest.MixedDigest)
 	proto = appendProfileBytes(proto, 14, digest.QueryHash[:6])
 	proto = appendProfileBytes(proto, 15, state)
 	proto = appendProfileInteger(proto, 17, int64(in.Epoch))
+	if devBlock != nil {
+		env23 := buildMedusaEnv23(in.Epoch, p.launchAnchorMs, p.procPid, p.procPpid, devBlock)
+		proto = appendProfileBytes(proto, 20, []byte("none"))
+		proto = appendProfileInteger(proto, 21, 369)
+		proto = appendProfileBytes(proto, 23, env23)
+		proto = appendProfileBytes(proto, 24, []byte(medusaEnv24JSON))
+	}
 
 	sig, err := buildPacket(packetInput{
 		Proto:    proto,
@@ -155,6 +206,7 @@ func (p *Profile) Produce(in ProduceInput) (ProduceResult, error) {
 		Proto:     proto,
 		Body:      in.Body,
 		Query:     query,
+		Flags:     [2]byte{flags[0], flags[1]},
 		Signature: sig,
 	}, nil
 }
@@ -192,7 +244,7 @@ func (p *Profile) Sign(in SignInput) (SignHeaders, error) {
 	}
 
 	return SignHeaders{
-		XGorgon:  publicProfileGorgon(prod.Query, prod.Body, in.Epoch, gorgonRand),
+		XGorgon:  publicProfileGorgon(prod.Query, prod.Body, in.Epoch, gorgonRand, prod.Flags),
 		XKhronos: formatInt64(int64(in.Epoch)),
 		XLadon:   base64.StdEncoding.EncodeToString(be32Bytes(in.Epoch)),
 		XArgus:   base64.StdEncoding.EncodeToString(le32Bytes(in.Epoch)),

@@ -99,7 +99,7 @@ func legacyZi(selector uint32, qBytes, bodyBytes, epochLE []byte, epoch uint32) 
 	return out
 }
 
-// legacyJi implements ji(r, e, t, n) from THLRedGuo hongguo.js (v04.06.04 legacy signer).
+// legacyJi implements the v04.06.04 legacy signer ji(r, e, t, n) digest.
 func legacyJi(qBytes, bodyBytes, epochLE []byte, epoch uint32) []byte {
 	i := ce(ce(ce(539167016, qBytes), bodyBytes), epochLE)
 	o := i & 15

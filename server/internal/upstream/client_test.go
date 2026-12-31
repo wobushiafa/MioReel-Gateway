@@ -201,7 +201,7 @@ func TestVideoModelBookAPIStripMedusaAndPostFallback(t *testing.T) {
 	var log []reqRec
 	var totalCalls int
 
-	// All 5 stripped video_tab requests return empty -> 6th video_tab sends x-medusa and succeeds!
+	// All 2 v5 requests and 5 stripped video_tab requests return empty -> 8th video_tab sends x-medusa and succeeds!
 	cli := NewClientWithTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		totalCalls++
 		log = append(log, reqRec{
@@ -210,7 +210,32 @@ func TestVideoModelBookAPIStripMedusaAndPostFallback(t *testing.T) {
 			path:      r.URL.Path,
 			hasMedusa: r.Header.Get("x-medusa") != "",
 		})
-		if totalCalls <= 5 {
+		if r.URL.Path == "/novel/player/multi_video_model/player/v1" {
+			if r.Method != http.MethodPost {
+				t.Fatalf("v5 call %d must be POST, got %s", totalCalls, r.Method)
+			}
+			if r.Header.Get("Content-Encoding") != "gzip" {
+				t.Fatalf("v5 call %d missing Content-Encoding: gzip", totalCalls)
+			}
+			if r.Header.Get("User-Agent") != signer.PlaybackV5UserAgent {
+				t.Fatalf("v5 call %d wrong User-Agent: %s", totalCalls, r.Header.Get("User-Agent"))
+			}
+			if r.Header.Get("x-medusa") == "" {
+				t.Fatalf("v5 call %d should include x-medusa", totalCalls)
+			}
+			body, _ := io.ReadAll(r.Body)
+			if len(body) < 2 || body[0] != 0x1f || body[1] != 0x8b {
+				t.Fatalf("v5 call %d body is not a gzip stream", totalCalls)
+			}
+			if r.URL.Query().Get("version_code") != "74332" {
+				t.Fatalf("v5 call %d must carry version_code=74332, got %s", totalCalls, r.URL.RawQuery)
+			}
+			if _, ok := r.URL.Query()["ts"]; ok {
+				t.Fatalf("v5 call %d query must not carry ts", totalCalls)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		if totalCalls <= 7 {
 			if r.Header.Get("x-medusa") != "" {
 				t.Fatalf("call %d should omit x-medusa", totalCalls)
 			}
@@ -243,13 +268,17 @@ func TestVideoModelBookAPIStripMedusaAndPostFallback(t *testing.T) {
 	if err != nil || model == nil || len(model.VideoList) != 1 {
 		t.Fatalf("FetchVideoModelWithContentType failed: err=%v model=%+v", err, model)
 	}
-	if len(log) != 6 || log[0].host != "reading.snssdk.com" || log[1].host != "api5-normal-sinfonlineb.fqnovel.com" ||
-		log[2].host != "api5-normal-sinfonlinea.fqnovel.com" || log[3].host != "api5-normal-sinfonlinec.fqnovel.com" ||
-		log[4].host != "api5-normal.fqnovel.com" || !log[5].hasMedusa {
+	if len(log) != 8 || log[0].host != "api5-normal-sinfonlinea.fqnovel.com" || log[0].method != "POST" ||
+		log[1].host != "reading.snssdk.com" || log[1].method != "POST" ||
+		log[2].host != "reading.snssdk.com" || log[2].method != "GET" ||
+		log[3].host != "api5-normal-sinfonlineb.fqnovel.com" ||
+		log[4].host != "api5-normal-sinfonlinea.fqnovel.com" ||
+		log[5].host != "api5-normal-sinfonlinec.fqnovel.com" ||
+		log[6].host != "api5-normal.fqnovel.com" || !log[7].hasMedusa {
 		t.Fatalf("unexpected video_tab retry log: %+v", log)
 	}
 
-	// Next call uses sticky preferred route (call 6) directly in 1 request
+	// Next call uses sticky preferred route (call 8) directly in 1 request
 	log = nil
 	model2, _, err := hg.FetchVideoModelWithContentType(context.Background(), prof, dev, vid, 1, time.Now().Add(10*time.Second))
 	if err != nil || model2 == nil || len(log) != 1 || !log[0].hasMedusa {
@@ -261,7 +290,7 @@ func TestVideoModelBookAPIStripMedusaAndPostFallback(t *testing.T) {
 	log = nil
 	totalCalls = 0
 	model3, _, err := hg.FetchVideoModelWithContentType(context.Background(), prof, dev, vid, 1, time.Now().Add(10*time.Second))
-	if err != nil || model3 == nil || len(log) != 6 || log[0].host != "reading.snssdk.com" {
+	if err != nil || model3 == nil || len(log) != 8 || log[0].host != "api5-normal-sinfonlinea.fqnovel.com" {
 		t.Fatalf("expected full route scan after ResetPreferredRoute, got err=%v log=%+v", err, log)
 	}
 
